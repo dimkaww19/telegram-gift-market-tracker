@@ -457,7 +457,8 @@ def record_listings(db: sqlite3.Connection, gift_id: int, gifts: list, seed_only
             if seeded and (old is None or old[0] != price):
                 changed.append(gift)
             db.execute("INSERT OR REPLACE INTO listings VALUES (?, ?, ?)", (gift_id, gift.slug, price))
-        db.execute("INSERT OR IGNORE INTO seeded VALUES (?)", (gift_id,))
+        if not seed_only:
+            db.execute("INSERT OR IGNORE INTO seeded VALUES (?)", (gift_id,))
     return changed
 
 
@@ -741,6 +742,9 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                         break
                 else:
                     LOG.warning("Hit five-page scan limit for gift %s", base.id)
+                if not was_seeded:
+                    db.execute("INSERT OR IGNORE INTO seeded VALUES (?)", (base.id,))
+                    db.commit()
                 timeout_streak.pop(base.id, None)
                 retry_after.pop(base.id, None)
             except FloodWaitError as exc:

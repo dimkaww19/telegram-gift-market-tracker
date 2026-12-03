@@ -57,6 +57,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(record_listings(self.db, 1, [gift("First-1")], seed_only=True), [])
         self.assertEqual(record_listings(self.db, 1, [gift("Second-1")], seed_only=True), [])
         self.assertEqual(self.db.execute("SELECT count(*) FROM listings WHERE gift_id = 1").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM seeded WHERE gift_id = 1").fetchone()[0], 0)
         self.assertEqual(record_listings(self.db, 1, [gift("Third-1")]), [gift("Third-1")])
 
     def test_price_and_links(self):
