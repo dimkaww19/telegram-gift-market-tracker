@@ -68,7 +68,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 gift_id = str(data["id"])
                 if gift_id not in {gift["id"] for gift in GIFTS}:
                     raise ValueError
-                state["filters"][gift_id] = {key: data.get(key, "") for key in ("max_ton", "max_stars", "backdrop_id", "pattern_id")}
+                state["filters"][gift_id] = {key: data.get(key, "") for key in
+                                             ("max_ton", "max_stars", "backdrop_id", "pattern_id", "currency")}
                 self.send_json(200, {"ok": True})
                 return
             if data.get("mode") == "all" and type(data.get("enabled")) is bool:

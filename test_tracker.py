@@ -56,6 +56,8 @@ class TrackerTests(unittest.TestCase):
         text = alert_text(gift(), [user], [])
         self.assertIn("https://t.me/nft/Test-1", text)
         self.assertIn("https://t.me/seller", text)
+        self.assertLess(text.index("Посмотреть подарок"), text.index("Продавец:"))
+        self.assertLess(text.index("Продавец:"), text.index("Цена:"))
 
     def test_collectible_username(self):
         user = SimpleNamespace(id=42, username=None, usernames=[types.Username("collectible", active=True)], first_name="Seller", last_name="")
@@ -113,10 +115,11 @@ class TrackerTests(unittest.TestCase):
         self.db.execute("INSERT INTO user_watched VALUES (77, 2)")
         self.db.commit()
         apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": False,
-            "selected": [1], "filters": {"1": {"max_ton": "1.5", "backdrop_id": "10"}}}))
+            "selected": [1], "filters": {"1": {"max_ton": "1.5", "backdrop_id": "10", "currency": "ton"}}}))
         self.assertEqual(watched_ids(self.db, 42), {1})
         self.assertEqual(watched_ids(self.db, 77), {2})
         self.assertEqual(filter_for(self.db, 1, 42)["max_ton"], "1.5")
+        self.assertEqual(filter_for(self.db, 1, 42)["currency"], "ton")
         with self.assertRaises(ValueError):
             apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": False,
                 "selected": [999], "filters": {}}))
@@ -160,9 +163,62 @@ class TrackerTests(unittest.TestCase):
             normalize_filter({"max_ton": "NaN"})
         with self.assertRaises(ValueError):
             normalize_filter({"pattern_id": "oops"})
+        with self.assertRaises(ValueError):
+            normalize_filter({"currency": "btc"})
+
+    def test_currency_filter_matches_only_selected_payment_method(self):
+        candidate = gift(price=2_000_000_000)
+        self.assertTrue(matches_filter(candidate, {"currency": "ton"}))
+        self.assertFalse(matches_filter(candidate, {"currency": "stars"}))
+        candidate.resell_amount.append(types.StarsAmount(100, 0))
+        self.assertTrue(matches_filter(candidate, {"currency": "stars", "max_stars": "150"}))
+        self.assertFalse(matches_filter(candidate, {"currency": "ton", "max_ton": "1", "max_stars": "150"}))
+        save_filter(self.db, 42, 1, {"currency": "stars"})
+        self.assertEqual(filter_for(self.db, 1, 42)["currency"], "stars")
+
+    def test_recent_feed_records_only_public_seller_username(self):
+        candidate = gift("Test-2")
+        public = SimpleNamespace(id=42, username="seller", first_name="Seller", last_name="")
+        tracker.record_recent_listing(self.db, 1, candidate, [public], [], now=1_700_000_000)
+        feed = tracker.recent_feed_payload(self.db)
+        self.assertEqual(feed["items"][0]["seller"], "@seller")
+        self.assertEqual(feed["items"][0]["url"], "https://t.me/nft/Test-2")
+        self.assertEqual(feed["items"][0]["seen_at"], "2023-11-14T22:13:20Z")
+        hidden = SimpleNamespace(id=42, username=None, first_name="Private", last_name="")
+        tracker.record_recent_listing(self.db, 1, candidate, [hidden], [], now=1_700_000_001)
+        self.assertEqual(tracker.recent_feed_payload(self.db)["items"][0]["seller"], "скрыт")
+
+    def test_existing_filter_table_gets_currency_column(self):
+        db = sqlite3.connect(":memory:")
+        try:
+            db.execute("CREATE TABLE user_gift_filters (user_id INTEGER, gift_id INTEGER, max_ton TEXT, max_stars TEXT, backdrop_id INTEGER, pattern_id INTEGER, PRIMARY KEY(user_id, gift_id))")
+            db.execute("INSERT INTO user_gift_filters VALUES (42, 1, '2', NULL, NULL, NULL)")
+            init_db(db)
+            self.assertEqual(filter_for(db, 1, 42)["currency"], "all")
+            self.assertEqual(filter_for(db, 1, 42)["max_ton"], "2")
+        finally:
+            db.close()
 
 
 class SellerDetailsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_caches_unique_gift_model_preview(self):
+        class FakeClient:
+            async def download_media(self, document, file, thumb):
+                return b"RIFF\x00\x00\x00\x00WEBPsample"
+
+        with tempfile.TemporaryDirectory() as temp:
+            old_dir = tracker.LOT_IMAGE_DIR
+            tracker.LOT_IMAGE_DIR = Path(temp)
+            try:
+                model = types.StarGiftAttributeModel("Model", SimpleNamespace(thumbs=[], mime_type="image/webp"),
+                                                     types.StarGiftAttributeRarityRare())
+                candidate = SimpleNamespace(slug="Test-1", attributes=[model])
+                path = await tracker.cache_unique_image(FakeClient(), candidate)
+                self.assertEqual(path, Path(temp) / "Test-1.webp")
+                self.assertTrue(path.is_file())
+            finally:
+                tracker.LOT_IMAGE_DIR = old_dir
+
     async def test_caches_telegram_catalog_image(self):
         class FakeClient:
             async def download_media(self, sticker, file, thumb):

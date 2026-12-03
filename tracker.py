@@ -11,16 +11,18 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from telethon import Button, TelegramClient, events, types
-from telethon.errors import FloodWaitError, MessageNotModifiedError, UserIsBlockedError
+from telethon.errors import FloodWaitError, MessageNotModifiedError, TimedOutError, UserIsBlockedError
 from telethon.tl.functions.payments import GetResaleStarGiftsRequest, GetStarGiftsRequest, GetStarGiftUpgradeAttributesRequest, GetUniqueStarGiftRequest
 
 LOG = logging.getLogger("gift_tracker")
 DB_PATH = Path("tracker.sqlite3")
 IMAGE_DIR = Path(__file__).parent / "gift_images"
+LOT_IMAGE_DIR = IMAGE_DIR / "lots"
 PATTERN_DIR = Path(__file__).parent / "pattern_images"
 LOCK_PATH = Path(__file__).parent / "tracker.lock"
 PAGE_SIZE = 8
@@ -107,13 +109,19 @@ def init_db(db: sqlite3.Connection) -> None:
     db.execute("CREATE TABLE IF NOT EXISTS listings (gift_id INTEGER NOT NULL, slug TEXT NOT NULL, price TEXT NOT NULL, PRIMARY KEY (gift_id, slug))")
     db.execute("CREATE TABLE IF NOT EXISTS seeded (gift_id INTEGER PRIMARY KEY)")
     db.execute("CREATE TABLE IF NOT EXISTS gift_filters (gift_id INTEGER PRIMARY KEY, max_ton TEXT, max_stars TEXT, backdrop_id INTEGER, pattern_id INTEGER)")
+    if "currency" not in {row[1] for row in db.execute("PRAGMA table_info(gift_filters)")}:
+        db.execute("ALTER TABLE gift_filters ADD COLUMN currency TEXT NOT NULL DEFAULT 'all'")
     db.execute("CREATE TABLE IF NOT EXISTS subscribers (user_id INTEGER PRIMARY KEY, dashboard_id INTEGER, launcher_id INTEGER)")
     if "launcher_id" not in {row[1] for row in db.execute("PRAGMA table_info(subscribers)")}:
         db.execute("ALTER TABLE subscribers ADD COLUMN launcher_id INTEGER")
     db.execute("CREATE TABLE IF NOT EXISTS user_settings (user_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key))")
     db.execute("CREATE TABLE IF NOT EXISTS user_watched (user_id INTEGER NOT NULL, gift_id INTEGER NOT NULL, PRIMARY KEY (user_id, gift_id))")
     db.execute("CREATE TABLE IF NOT EXISTS user_gift_filters (user_id INTEGER NOT NULL, gift_id INTEGER NOT NULL, max_ton TEXT, max_stars TEXT, backdrop_id INTEGER, pattern_id INTEGER, PRIMARY KEY (user_id, gift_id))")
+    if "currency" not in {row[1] for row in db.execute("PRAGMA table_info(user_gift_filters)")}:
+        db.execute("ALTER TABLE user_gift_filters ADD COLUMN currency TEXT NOT NULL DEFAULT 'all'")
     db.execute("CREATE TABLE IF NOT EXISTS pending_alerts (user_id INTEGER NOT NULL, gift_id INTEGER NOT NULL, slug TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (user_id, gift_id, slug))")
+    db.execute("CREATE TABLE IF NOT EXISTS recent_listings (gift_id INTEGER NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL, num INTEGER NOT NULL, price TEXT NOT NULL, seller TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (gift_id, slug))")
+    db.execute("CREATE INDEX IF NOT EXISTS recent_listings_seen_at ON recent_listings(seen_at DESC)")
     db.commit()
 
 
@@ -141,19 +149,26 @@ def watched_ids(db: sqlite3.Connection, user_id: int | None = None) -> set[int]:
 
 def filter_for(db: sqlite3.Connection, gift_id: int, user_id: int | None = None) -> dict:
     if user_id is None:
-        row = db.execute("SELECT max_ton, max_stars, backdrop_id, pattern_id FROM gift_filters WHERE gift_id = ?", (gift_id,)).fetchone()
+        row = db.execute("SELECT max_ton, max_stars, backdrop_id, pattern_id, currency FROM gift_filters WHERE gift_id = ?", (gift_id,)).fetchone()
     else:
-        row = db.execute("SELECT max_ton, max_stars, backdrop_id, pattern_id FROM user_gift_filters WHERE user_id = ? AND gift_id = ?", (user_id, gift_id)).fetchone()
+        row = db.execute("SELECT max_ton, max_stars, backdrop_id, pattern_id, currency FROM user_gift_filters WHERE user_id = ? AND gift_id = ?", (user_id, gift_id)).fetchone()
     if not row:
-        return {"max_ton": "", "max_stars": "", "backdrop_id": "", "pattern_id": ""}
-    return dict(zip(("max_ton", "max_stars", "backdrop_id", "pattern_id"),
-                    ("" if value is None else str(value) for value in row)))
+        return {"max_ton": "", "max_stars": "", "backdrop_id": "", "pattern_id": "", "currency": "all"}
+    values = dict(zip(("max_ton", "max_stars", "backdrop_id", "pattern_id", "currency"),
+                      ("" if value is None else str(value) for value in row)))
+    values["currency"] = values["currency"] or "all"
+    return values
+
+
+def filter_is_active(criteria: dict) -> bool:
+    return criteria.get("currency", "all") != "all" or any(
+        criteria.get(key) for key in ("max_ton", "max_stars", "backdrop_id", "pattern_id"))
 
 
 def save_filter(db: sqlite3.Connection, user_id: int, gift_id: int, criteria: dict) -> None:
     values = normalize_filter(criteria)
-    db.execute("INSERT OR REPLACE INTO user_gift_filters VALUES (?, ?, ?, ?, ?, ?)",
-               (user_id, gift_id, values["max_ton"], values["max_stars"], values["backdrop_id"], values["pattern_id"]))
+    db.execute("INSERT OR REPLACE INTO user_gift_filters (user_id, gift_id, max_ton, max_stars, backdrop_id, pattern_id, currency) VALUES (?, ?, ?, ?, ?, ?, ?)",
+               (user_id, gift_id, values["max_ton"], values["max_stars"], values["backdrop_id"], values["pattern_id"], values["currency"]))
     db.commit()
 
 
@@ -168,13 +183,16 @@ def migrate_owner_settings(db: sqlite3.Connection, owner_id: int) -> None:
     register_subscriber(db, owner_id)
     db.execute("INSERT OR IGNORE INTO user_settings SELECT ?, key, value FROM settings WHERE key != 'owner_settings_migrated'", (owner_id,))
     db.execute("INSERT OR IGNORE INTO user_watched SELECT ?, gift_id FROM watched", (owner_id,))
-    db.execute("INSERT OR IGNORE INTO user_gift_filters SELECT ?, gift_id, max_ton, max_stars, backdrop_id, pattern_id FROM gift_filters", (owner_id,))
+    db.execute("INSERT OR IGNORE INTO user_gift_filters (user_id, gift_id, max_ton, max_stars, backdrop_id, pattern_id, currency) SELECT ?, gift_id, max_ton, max_stars, backdrop_id, pattern_id, currency FROM gift_filters", (owner_id,))
     db.execute("INSERT OR REPLACE INTO settings VALUES ('owner_settings_migrated', '1')")
     db.commit()
 
 
 def normalize_filter(data: dict) -> dict:
-    result = {}
+    currency = str(data.get("currency") or "all").lower()
+    if currency not in ("all", "ton", "stars"):
+        raise ValueError("Неверная валюта")
+    result = {"currency": currency}
     for key in ("max_ton", "max_stars"):
         value = str(data.get(key) or "").strip().replace(",", ".")
         if value:
@@ -209,7 +227,13 @@ def matches_filter(gift, criteria: dict) -> bool:
             limits["max_ton"].append(Decimal(amount.amount) / Decimal(1_000_000_000))
         elif isinstance(amount, types.StarsAmount):
             limits["max_stars"].append(Decimal(amount.amount) + Decimal(amount.nanos) / Decimal(1_000_000_000))
-    requested = [key for key in limits if criteria.get(key)]
+    currency = criteria.get("currency") or "all"
+    if currency not in ("all", "ton", "stars"):
+        return False
+    allowed = ("max_ton",) if currency == "ton" else (("max_stars",) if currency == "stars" else tuple(limits))
+    if currency != "all" and not any(limits[key] for key in allowed):
+        return False
+    requested = [key for key in allowed if criteria.get(key)]
     if requested and not any(any(price <= Decimal(criteria[key]) for price in limits[key]) for key in requested):
         return False
     attrs = getattr(gift, "attributes", None) or []
@@ -225,6 +249,15 @@ def matches_filter(gift, criteria: dict) -> bool:
 def image_path(gift_id: int) -> Path | None:
     for extension in ("webp", "png", "jpg", "gif"):
         path = IMAGE_DIR / f"{gift_id}.{extension}"
+        if path.is_file():
+            return path
+    return None
+
+
+def lot_image_path(slug: str) -> Path | None:
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", slug)
+    for extension in ("webp", "png", "jpg", "gif"):
+        path = LOT_IMAGE_DIR / f"{stem}.{extension}"
         if path.is_file():
             return path
     return None
@@ -296,6 +329,31 @@ async def cache_pattern_image(client: TelegramClient, pattern_id: int, document)
     return None
 
 
+async def cache_unique_image(client: TelegramClient, gift) -> Path | None:
+    """Try the model image of a particular unique gift for its alert preview."""
+    if existing := lot_image_path(gift.slug):
+        return existing
+    model = next((attr for attr in getattr(gift, "attributes", None) or []
+                  if isinstance(attr, types.StarGiftAttributeModel)), None)
+    if model is None:
+        return None
+    document = model.document
+    thumbs = [thumb for thumb in getattr(document, "thumbs", None) or []
+              if isinstance(thumb, (types.PhotoSize, types.PhotoCachedSize))]
+    thumbs.sort(key=lambda thumb: getattr(thumb, "size", 0), reverse=True)
+    LOT_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    for thumb in [*thumbs, None]:
+        if thumb is None and getattr(document, "mime_type", "") not in ("image/webp", "image/png", "image/jpeg", "image/gif"):
+            break
+        data = await client.download_media(document, file=bytes, thumb=thumb)
+        if data and (extension := image_extension(data)):
+            stem = re.sub(r"[^A-Za-z0-9_-]", "_", gift.slug)
+            path = LOT_IMAGE_DIR / f"{stem}.{extension}"
+            path.write_bytes(data)
+            return path
+    return None
+
+
 def format_prices(amounts: list) -> str:
     prices = []
     for amount in amounts or []:
@@ -346,10 +404,39 @@ def seller_label(gift, users: list, chats: list) -> str:
 def alert_text(gift, users: list, chats: list) -> str:
     title = html.escape(gift.title)
     slug = html.escape(gift.slug, quote=True)
-    return (f"🎁 <b>Новый лот: {title} #{gift.num}</b>\n"
-            f"Цена: {html.escape(format_prices(gift.resell_amount))}\n"
-            f"Продавец: {seller_label(gift, users, chats)}\n"
-            f'<a href="https://t.me/nft/{slug}">Открыть объявление</a>')
+    url = f"https://t.me/nft/{slug}"
+    return (f"🎁 <b>{title} #{gift.num}</b>\n"
+            f'🔗 <a href="{url}">Посмотреть подарок</a>\n'
+            f"<code>{url}</code>\n\n"
+            f"👤 Продавец: {seller_label(gift, users, chats)}\n"
+            f"💰 Цена: {html.escape(format_prices(gift.resell_amount))}")
+
+
+def public_seller(gift, users: list, chats: list) -> str:
+    username = public_username(owner_entity(gift, users, chats))
+    return f"@{username}" if username else "скрыт"
+
+
+def record_recent_listing(db: sqlite3.Connection, gift_id: int, gift, users: list, chats: list,
+                          now: int | None = None) -> None:
+    timestamp = int(time.time()) if now is None else now
+    with db:
+        db.execute("INSERT OR REPLACE INTO recent_listings VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (gift_id, gift.slug, gift.title, gift.num, format_prices(gift.resell_amount),
+                    public_seller(gift, users, chats), timestamp))
+        db.execute("DELETE FROM recent_listings WHERE rowid NOT IN "
+                   "(SELECT rowid FROM recent_listings ORDER BY seen_at DESC, rowid DESC LIMIT 60)")
+
+
+def recent_feed_payload(db: sqlite3.Connection) -> dict:
+    rows = db.execute("SELECT gift_id, slug, title, num, price, seller, seen_at "
+                      "FROM recent_listings ORDER BY seen_at DESC, rowid DESC LIMIT 60").fetchall()
+    items = []
+    for gift_id, slug, title, num, price, seller, seen_at in rows:
+        items.append({"gift_id": str(gift_id), "slug": slug, "title": title, "num": num,
+                      "url": f"https://t.me/nft/{slug}", "price": price,
+                      "seller": seller, "seen_at": datetime.fromtimestamp(seen_at, timezone.utc).isoformat().replace("+00:00", "Z")})
+    return {"updated_at": items[0]["seen_at"] if items else None, "items": items}
 
 
 def owner_entity(gift, users: list, chats: list):
@@ -519,7 +606,7 @@ def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url
     state = {"all": setting(db, "all", user_id=user_id) == "1",
              "selected": sorted(watched_ids(db, user_id)),
              "filters": {str(g.id): filter_for(db, g.id, user_id) for g in gifts
-                         if any(filter_for(db, g.id, user_id).values())}}
+                         if filter_is_active(filter_for(db, g.id, user_id))}}
     encoded = base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode().rstrip("=")
     return f"{site_url}/?state={encoded}"
 
@@ -553,8 +640,8 @@ def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw
         db.executemany("INSERT INTO user_watched VALUES (?, ?)", ((user_id, gift_id) for gift_id in selected_ids))
         db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'all', ?)", (user_id, "1" if payload["all"] else "0"))
         db.execute("DELETE FROM user_gift_filters WHERE user_id = ?", (user_id,))
-        db.executemany("INSERT INTO user_gift_filters VALUES (?, ?, ?, ?, ?, ?)",
-                       ((user_id, gift_id, values["max_ton"], values["max_stars"], values["backdrop_id"], values["pattern_id"])
+        db.executemany("INSERT INTO user_gift_filters (user_id, gift_id, max_ton, max_stars, backdrop_id, pattern_id, currency) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       ((user_id, gift_id, values["max_ton"], values["max_stars"], values["backdrop_id"], values["pattern_id"], values["currency"])
                         for gift_id, values in normalized.items()))
 
 
@@ -566,11 +653,16 @@ def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set
 
 def filter_menu(db: sqlite3.Connection, gift, user_id: int, page: int):
     criteria = filter_for(db, gift.id, user_id)
+    currency_label = {"all": "TON и Stars", "ton": "только TON", "stars": "только Stars"}[criteria["currency"]]
     text = (f"⚙ Фильтры · {gift_name(gift)}\n"
+            f"Валюта: {currency_label}\n"
             f"Цена до: {criteria['max_ton'] or 'любая'} TON / {criteria['max_stars'] or 'любая'} Stars\n"
             f"Фон: {criteria['backdrop_id'] or 'любой'} · Узор: {criteria['pattern_id'] or 'любой'}\n"
             "Выбирай кнопками. Подходящие новые лоты бот пришлёт в этот чат.")
     buttons = [
+        [Button.inline(("✅ " if criteria["currency"] == mode else "") + label,
+                       f"currency:{gift.id}:{page}:{mode}".encode())
+         for mode, label in (("all", "Всё"), ("ton", "💎 TON"), ("stars", "⭐ Stars"))],
         [Button.inline("💎 Цена TON", f"price:{gift.id}:t:{page}:".encode()),
          Button.inline("⭐ Цена Stars", f"price:{gift.id}:s:{page}:".encode())],
         [Button.inline("🎨 Фон", f"traits:{gift.id}:b:{page}:0".encode()),
@@ -612,7 +704,11 @@ def trait_menu(gift, field: str, page: int, option_page: int, options: dict, sel
 
 async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connection,
                gifts: list, config: Config) -> None:
+    from recent_feed import publish_recent_feed
+
     cursor = 0
+    timeout_streak: dict[int, int] = {}
+    retry_after: dict[int, float] = {}
     last_catalog_refresh = time.monotonic()
     while True:
         if time.monotonic() - last_catalog_refresh > 1800:
@@ -635,22 +731,33 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
         batch = [targets[(cursor + index) % len(targets)] for index in range(min(config.scan_batch, len(targets)))]
         cursor = (cursor + len(batch)) % len(targets)
         for base in batch:
+            if time.monotonic() < retry_after.get(base.id, 0):
+                continue
             try:
                 offset = ""
                 for page in range(5):
                     result = await client(GetResaleStarGiftsRequest(gift_id=base.id, offset=offset, limit=100))
                     known = any(db.execute("SELECT 1 FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug)).fetchone() for gift in result.gifts)
                     was_seeded = bool(db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (base.id,)).fetchone())
+                    new_slugs = {gift.slug for gift in result.gifts if was_seeded and not db.execute(
+                        "SELECT 1 FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug)).fetchone()}
                     for gift in record_listings(db, base.id, result.gifts):
                         recipients = recipients_for(db, base.id, gift, all_on_users)
-                        if not recipients:
+                        if not recipients and gift.slug not in new_slugs:
                             continue
                         try:
                             detailed_gift, users, chats = await seller_details(client, gift, result.users, result.chats)
-                            message = alert_text(detailed_gift, users, chats)
-                            db.executemany("INSERT OR REPLACE INTO pending_alerts VALUES (?, ?, ?, ?)",
-                                           ((user_id, base.id, gift.slug, message) for user_id in recipients))
-                            db.commit()
+                            if gift.slug in new_slugs:
+                                record_recent_listing(db, base.id, detailed_gift, users, chats)
+                            if recipients:
+                                try:
+                                    await cache_unique_image(client, detailed_gift)
+                                except Exception:
+                                    LOG.debug("Could not cache unique gift image for %s", gift.slug, exc_info=True)
+                                message = alert_text(detailed_gift, users, chats)
+                                db.executemany("INSERT OR REPLACE INTO pending_alerts VALUES (?, ?, ?, ?)",
+                                               ((user_id, base.id, gift.slug, message) for user_id in recipients))
+                                db.commit()
                         except Exception:
                             LOG.exception("Failed to prepare alert for %s; it will be retried on next scan", gift.slug)
                             db.execute("DELETE FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug))
@@ -660,19 +767,42 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                         break
                 else:
                     LOG.warning("Hit five-page scan limit for gift %s", base.id)
+                timeout_streak.pop(base.id, None)
+                retry_after.pop(base.id, None)
             except FloodWaitError as exc:
                 LOG.warning("Telegram rate limit: sleeping %s seconds", exc.seconds)
                 await asyncio.sleep(exc.seconds + 1)
+            except (TimedOutError, TimeoutError) as exc:
+                timeout_streak[base.id] = timeout_streak.get(base.id, 0) + 1
+                delay = min(300, 10 * 2 ** min(timeout_streak[base.id] - 1, 5))
+                retry_after[base.id] = time.monotonic() + delay
+                LOG.warning("Telegram resale request timed out for gift %s; retrying on next scan after %s seconds (%s)",
+                            base.id, delay, type(exc).__name__)
             except Exception:
                 LOG.exception("Scan failed for gift %s", base.id)
             await asyncio.sleep(config.poll_seconds)
+        try:
+            await asyncio.to_thread(publish_recent_feed, recent_feed_payload(db))
+        except Exception:
+            LOG.exception("Could not publish recent listings feed")
 
 
 async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> None:
     rows = db.execute("SELECT user_id, gift_id, slug, text FROM pending_alerts ORDER BY rowid LIMIT 50").fetchall()
     for user_id, gift_id, slug, message in rows:
         try:
-            await bot.send_message(user_id, message, parse_mode="html", link_preview=False)
+            sent = False
+            for image in filter(None, (lot_image_path(slug), image_path(gift_id))):
+                try:
+                    await bot.send_file(user_id, image, caption=message, parse_mode="html")
+                    sent = True
+                    break
+                except (FloodWaitError, UserIsBlockedError):
+                    raise
+                except Exception:
+                    LOG.warning("Could not send gift image for %s; trying fallback", slug, exc_info=True)
+            if not sent:
+                await bot.send_message(user_id, message, parse_mode="html", link_preview=False)
         except UserIsBlockedError:
             LOG.info("User %s blocked the bot; subscription paused", user_id)
             db.execute("DELETE FROM subscribers WHERE user_id = ?", (user_id,))
@@ -688,6 +818,9 @@ async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> None:
         else:
             db.execute("DELETE FROM pending_alerts WHERE user_id = ? AND gift_id = ? AND slug = ?", (user_id, gift_id, slug))
             db.commit()
+            if not db.execute("SELECT 1 FROM pending_alerts WHERE slug = ?", (slug,)).fetchone():
+                if image := lot_image_path(slug):
+                    image.unlink(missing_ok=True)
 
 
 async def main() -> None:
@@ -696,7 +829,8 @@ async def main() -> None:
     config = load_config()
     db = sqlite3.connect(DB_PATH)
     init_db(db)
-    user = TelegramClient("market_user", config.api_id, config.api_hash)
+    user = TelegramClient("market_user", config.api_id, config.api_hash,
+                          request_retries=2, raise_last_call_error=True)
     bot = TelegramClient("alert_bot", config.api_id, config.api_hash)
     await user.start()
     if config.owner_id is None:
@@ -896,7 +1030,7 @@ async def main() -> None:
             except ValueError:
                 await event.answer("Неверная страница")
                 return
-        elif data.startswith(("filter:", "clear:", "price:", "pk:", "traits:", "choose:")):
+        elif data.startswith(("filter:", "clear:", "currency:", "price:", "pk:", "traits:", "choose:")):
             try:
                 parts = data.split(":")
                 gift_id = int(parts[1])
@@ -905,6 +1039,17 @@ async def main() -> None:
                     page = int(parts[2])
                     if parts[0] == "clear":
                         save_filter(db, user_id, gift_id, {})
+                    view = filter_menu(db, gift, user_id, page)
+                elif parts[0] == "currency":
+                    page, currency = int(parts[2]), parts[3]
+                    if currency not in ("all", "ton", "stars"):
+                        raise ValueError
+                    criteria = filter_for(db, gift_id, user_id)
+                    criteria["currency"] = currency
+                    save_filter(db, user_id, gift_id, criteria)
+                    if setting(db, "all", user_id=user_id) != "1":
+                        db.execute("INSERT OR IGNORE INTO user_watched VALUES (?, ?)", (user_id, gift_id))
+                        db.commit()
                     view = filter_menu(db, gift, user_id, page)
                 elif parts[0] == "price":
                     field, page = parts[2], int(parts[3])

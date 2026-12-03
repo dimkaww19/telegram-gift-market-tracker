@@ -63,12 +63,14 @@ class MiniAppTests(unittest.TestCase):
                         self.assertEqual(json.load(response)["backdrops"][0]["name"], "Emerald")
                     with urllib.request.urlopen(base + "/patterns/20") as response:
                         self.assertEqual(response.headers["Content-Type"], "image/webp")
-                    payload = {"id": "123", "max_ton": "1.5", "max_stars": "", "backdrop_id": "10", "pattern_id": ""}
+                    payload = {"id": "123", "max_ton": "1.5", "max_stars": "", "backdrop_id": "10", "pattern_id": "", "currency": "ton"}
                     request = urllib.request.Request(base + "/api/filter", data=json.dumps(payload).encode(), headers={**auth, "Content-Type": "application/json"})
                     with urllib.request.urlopen(request) as response:
                         self.assertTrue(json.load(response)["ok"])
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
-                        self.assertEqual(json.load(response)["filters"]["123"]["max_ton"], "1.5")
+                        saved_filter = json.load(response)["filters"]["123"]
+                        self.assertEqual(saved_filter["max_ton"], "1.5")
+                        self.assertEqual(saved_filter["currency"], "ton")
                 finally:
                     server.shutdown()
                     server.server_close()

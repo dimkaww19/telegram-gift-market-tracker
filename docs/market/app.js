@@ -22,6 +22,9 @@ const all = document.getElementById("watch-all");
 const notice = document.getElementById("notice");
 const sort = document.getElementById("sort");
 const panel = document.getElementById("filter-panel");
+const catalogPanel = document.getElementById("catalog-panel");
+const openCatalogButton = document.getElementById("open-catalog");
+const recentList = document.getElementById("recent-list");
 const pickerOverlay = document.getElementById("picker-overlay");
 const pickerSheet = document.querySelector(".picker-sheet");
 const pickerShade = document.querySelector(".picker-shade");
@@ -40,6 +43,7 @@ let busy = false;
 let closeTimer = null;
 let gripStartY = null;
 let gripDistance = 0;
+let catalogOpen = false;
 
 function setTheme(theme) {
   if (!["green", "brown", "peach", "blue"].includes(theme)) return;
@@ -105,7 +109,7 @@ async function api(path, body) {
     }
     if (path === "/api/filter") {
       staticState.filters[String(body.id)] = { max_ton: body.max_ton, max_stars: body.max_stars,
-        backdrop_id: body.backdrop_id, pattern_id: body.pattern_id };
+        backdrop_id: body.backdrop_id, pattern_id: body.pattern_id, currency: body.currency };
       return { ok: true };
     }
     return JSON.parse(JSON.stringify(staticState));
@@ -120,7 +124,7 @@ async function api(path, body) {
     };
     if (path === "/api/filter") {
       previewState.filters[body.id] = { max_ton: body.max_ton, max_stars: body.max_stars,
-        backdrop_id: body.backdrop_id, pattern_id: body.pattern_id };
+        backdrop_id: body.backdrop_id, pattern_id: body.pattern_id, currency: body.currency };
       return { ok: true };
     }
     if (path === "/api/watch") {
@@ -153,6 +157,9 @@ function render() {
   document.getElementById("watch-count").textContent = state.all ? "ВСЕ" : String(selected.size);
   document.getElementById("seen-count").textContent = new Intl.NumberFormat("ru-RU").format(state.listings);
   document.getElementById("total-count").textContent = `${state.gifts.length} видов`;
+  document.getElementById("selection-summary").textContent = state.all
+    ? `Все ${state.gifts.length} коллекций под наблюдением`
+    : selected.size ? `Выбрано ${selected.size} из ${state.gifts.length}` : "Пока ничего не выбрано";
   all.checked = state.all;
   all.disabled = busy;
   const query = search.value.trim().toLocaleLowerCase("ru");
@@ -172,6 +179,7 @@ function render() {
     const active = !state.all && selected.has(gift.id);
     const item = document.createElement("div");
     item.className = "gift-item";
+    item.dataset.giftId = gift.id;
     const row = document.createElement("button");
     row.type = "button";
     row.className = `gift-row${active ? " selected" : ""}`;
@@ -210,8 +218,24 @@ function render() {
     filter.setAttribute("aria-label", `Фильтры: ${gift.name}`);
     filter.addEventListener("click", () => openFilters(gift));
     item.append(row, filter);
+    if (filterGiftId === gift.id && !panel.hidden) item.append(panel);
     list.append(item);
   }
+}
+
+function setCatalogOpen(open) {
+  catalogOpen = open;
+  catalogPanel.hidden = !open;
+  openCatalogButton.setAttribute("aria-expanded", String(open));
+  openCatalogButton.classList.toggle("is-open", open);
+  if (!open) closeFilters();
+  if (open) catalogPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function closeFilters() {
+  panel.hidden = true;
+  filterGiftId = null;
+  filterGift = null;
 }
 
 function selectedOption(type) {
@@ -323,8 +347,15 @@ function openPicker(type) {
 }
 
 async function openFilters(gift) {
+  if (filterGiftId === gift.id && !panel.hidden) {
+    closeFilters();
+    render();
+    return;
+  }
   filterGiftId = gift.id;
   filterGift = gift;
+  const row = [...list.querySelectorAll(".gift-item")].find(item => item.dataset.giftId === gift.id);
+  if (row) row.append(panel);
   panel.hidden = false;
   document.getElementById("filter-gift-name").textContent = gift.name;
   document.getElementById("preview-image").src = gift.image || "gift-placeholder.svg";
@@ -341,6 +372,9 @@ async function openFilters(gift) {
     const current = state.filters?.[gift.id] || {};
     document.getElementById("max-ton").value = current.max_ton || "";
     document.getElementById("max-stars").value = current.max_stars || "";
+    const currency = ["all", "ton", "stars"].includes(current.currency) ? current.currency : "all";
+    panel.querySelector(`input[name="currency"][value="${currency}"]`).checked = true;
+    updatePriceAvailability();
     traitSelection = { backdrop: String(current.backdrop_id || ""), pattern: String(current.pattern_id || "") };
     updateTraitPreview();
     document.getElementById("backdrop-picker").disabled = false;
@@ -348,8 +382,17 @@ async function openFilters(gift) {
     document.getElementById("filter-save").disabled = false;
   } catch (error) {
     showNotice(error.message);
-    panel.hidden = true;
+    closeFilters();
   }
+}
+
+function updatePriceAvailability() {
+  const choice = panel.querySelector('input[name="currency"]:checked')?.value || "all";
+  document.getElementById("max-ton").disabled = choice === "stars";
+  document.getElementById("max-stars").disabled = choice === "ton";
+  document.querySelector(".filter-hint").textContent = choice === "all"
+    ? "Если заданы оба порога цены, подойдёт лот с TON или Stars ниже соответствующего порога."
+    : choice === "ton" ? "Показывать только лоты с ценой в TON." : "Показывать только лоты с ценой в Stars.";
 }
 
 async function saveFilters(clear = false) {
@@ -358,7 +401,8 @@ async function saveFilters(clear = false) {
   const body = { id, max_ton: clear ? "" : document.getElementById("max-ton").value,
     max_stars: clear ? "" : document.getElementById("max-stars").value,
     backdrop_id: clear ? "" : traitSelection.backdrop,
-    pattern_id: clear ? "" : traitSelection.pattern };
+    pattern_id: clear ? "" : traitSelection.pattern,
+    currency: clear ? "all" : panel.querySelector('input[name="currency"]:checked')?.value || "all" };
   if ([body.max_ton, body.max_stars].some(v => v && (!Number.isFinite(Number(v)) || Number(v) < 0))) {
     showNotice("Цена должна быть неотрицательным числом");
     return;
@@ -371,8 +415,7 @@ async function saveFilters(clear = false) {
       await api("/api/watch", { mode: "gift", id, enabled: true });
     }
     await refresh();
-    panel.hidden = true;
-    filterGiftId = null;
+    closeFilters();
     showNotice(isStaticSite ? "Выбор готов. Нажми «Применить в боте» внизу страницы." :
       clear ? "Фильтры сброшены" : "Фильтры сохранены. Новые подходящие лоты придут в чат.");
   } catch (error) {
@@ -392,7 +435,99 @@ async function refresh() {
     ? '<span class="live-dot"></span>Демо'
     : '<span class="live-dot"></span>Сканирование';
   render();
+  if (latestRecentFeed) renderRecent(latestRecentFeed);
 }
+
+const recentFeedUrl = "https://api.github.com/repos/dimkaww19/telegram-gift-market-tracker/issues/1";
+let lastRecentFetch = 0;
+let recentLoading = false;
+let latestRecentFeed = null;
+
+function safeGiftUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname === "t.me" && url.pathname.startsWith("/nft/") ? url.href : null;
+  } catch (_) { return null; }
+}
+
+function dateLabel(value) {
+  const date = typeof value === "number" ? new Date(value * 1000) : new Date(value);
+  if (Number.isNaN(date.getTime())) return "Недавно";
+  return new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(date);
+}
+
+function renderRecent(feed) {
+  recentList.replaceChildren();
+  const items = Array.isArray(feed.items) ? feed.items : [];
+  document.getElementById("recent-updated").textContent = feed.updated_at
+    ? `Обновлено ${dateLabel(feed.updated_at)}` : "Ожидаем новые лоты";
+  if (!items.length) {
+    const empty = document.createElement("p");
+    empty.className = "recent-empty";
+    empty.textContent = "Новых объявлений после запуска сканера пока нет. Здесь появятся лоты из отслеживаемых ботом коллекций.";
+    recentList.append(empty);
+    return;
+  }
+  const images = new Map((state?.gifts || staticCatalog?.gifts || []).map(gift => [String(gift.id), gift.image]));
+  for (const item of items.slice(0, 40)) {
+    const href = safeGiftUrl(item.url);
+    if (!href) continue;
+    const card = document.createElement("article");
+    card.className = "recent-card";
+    const image = document.createElement("img");
+    image.className = "recent-image";
+    image.src = images.get(String(item.gift_id)) || "gift-placeholder.svg";
+    image.alt = "";
+    image.loading = "lazy";
+    image.onerror = () => { image.onerror = null; image.src = "gift-placeholder.svg"; };
+    const copy = document.createElement("div");
+    copy.className = "recent-copy";
+    const title = document.createElement("a");
+    title.href = href;
+    title.target = "_blank";
+    title.rel = "noopener noreferrer";
+    title.textContent = `${item.title || "Подарок"}${item.num ? ` #${item.num}` : ""} ↗`;
+    title.addEventListener("click", event => {
+      if (webapp?.openTelegramLink) {
+        event.preventDefault();
+        webapp.openTelegramLink(href);
+      }
+    });
+    const details = document.createElement("p");
+    details.textContent = `${item.seller || "Продавец скрыт"} · ${dateLabel(item.seen_at)}`;
+    copy.append(title, details);
+    const price = document.createElement("strong");
+    price.className = "recent-price";
+    price.textContent = item.price || "Цена не указана";
+    card.append(image, copy, price);
+    recentList.append(card);
+  }
+  if (!recentList.children.length) recentList.textContent = "Недавние лоты пока недоступны.";
+}
+
+async function loadRecent(force = false) {
+  if (recentLoading || (!force && Date.now() - lastRecentFetch < 90000)) return;
+  recentLoading = true;
+  lastRecentFetch = Date.now();
+  try {
+    const response = await fetch(`${recentFeedUrl}?t=${Math.floor(Date.now() / 90000)}`, { cache: "no-store" });
+    if (!response.ok) throw new Error("Источник временно недоступен");
+    const issue = await response.json();
+    latestRecentFeed = JSON.parse(issue.body || "{}");
+    renderRecent(latestRecentFeed);
+  } catch (_) {
+    if (!recentList.querySelector(".recent-card")) {
+      recentList.innerHTML = '<p class="recent-empty">Недавние лоты сейчас недоступны. Попробуй открыть раздел чуть позже.</p>';
+    }
+    document.getElementById("recent-updated").textContent = "Нет связи";
+  } finally {
+    recentLoading = false;
+  }
+}
+
+loadRecent();
+setInterval(() => { if (!document.hidden) loadRecent(); }, 90000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadRecent(); });
 
 async function change(body) {
   if (busy) return;
@@ -413,9 +548,12 @@ async function change(body) {
 }
 
 all.addEventListener("change", () => change({ mode: "all", enabled: all.checked }));
-search.addEventListener("input", render);
+openCatalogButton.addEventListener("click", () => setCatalogOpen(!catalogOpen));
+document.getElementById("close-catalog").addEventListener("click", () => setCatalogOpen(false));
+search.addEventListener("input", () => { closeFilters(); render(); });
 sort.addEventListener("change", render);
-document.getElementById("filter-close").addEventListener("click", () => { panel.hidden = true; filterGiftId = null; });
+document.getElementById("filter-close").addEventListener("click", () => { closeFilters(); render(); });
+panel.querySelectorAll('input[name="currency"]').forEach(input => input.addEventListener("change", updatePriceAvailability));
 document.getElementById("filter-save").addEventListener("click", () => saveFilters());
 document.getElementById("filter-clear").addEventListener("click", () => saveFilters(true));
 document.getElementById("backdrop-picker").addEventListener("click", () => openPicker("backdrop"));
@@ -427,7 +565,8 @@ document.getElementById("static-apply").addEventListener("click", () => {
     return;
   }
   const filters = Object.fromEntries(Object.entries(staticState.filters).filter(([, values]) =>
-    values && Object.values(values).some(Boolean)));
+    values && (values.max_ton || values.max_stars || values.backdrop_id || values.pattern_id ||
+      (values.currency && values.currency !== "all"))));
   const payload = JSON.stringify({ v: 1, all: staticState.all,
     selected: staticState.selected.map(Number), filters });
   if (new TextEncoder().encode(payload).length > 4096) {

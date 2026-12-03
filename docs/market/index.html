@@ -32,19 +32,25 @@
     <section class="controls" aria-labelledby="collections-title">
       <div class="section-title"><div><p class="eyebrow">НАСТРОЙКА ПОИСКА</p><h2 id="collections-title">Коллекции</h2></div><span id="total-count" class="total">—</span></div>
       <label class="all-row" for="watch-all"><span class="all-symbol" aria-hidden="true">∞</span><span class="all-text"><strong>Следить за всеми</strong><small>Проверять каждую доступную коллекцию</small></span><input id="watch-all" type="checkbox"><span class="switch" aria-hidden="true"></span></label>
-      <div class="search-wrap"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Найти подарок" autocomplete="off" aria-label="Найти подарок"></div>
-      <label class="sort-row">Сортировка <select id="sort"><option value="name">По названию</option><option value="count-desc">Больше лотов</option><option value="count-asc">Меньше лотов</option></select></label>
+      <button id="open-catalog" class="catalog-open" type="button" aria-expanded="false" aria-controls="catalog-panel"><span><strong>Выбрать подарки</strong><small id="selection-summary">Пока ничего не выбрано</small></span><span class="catalog-open-arrow" aria-hidden="true">↗</span></button>
       <div id="notice" class="notice" role="status" hidden></div>
-      <div id="gift-list" class="gift-list" aria-live="polite"></div>
+      <div id="catalog-panel" class="catalog-panel" hidden>
+        <div class="catalog-panel-heading"><span>ВСЕ ПОДАРКИ</span><button id="close-catalog" type="button" aria-label="Свернуть список подарков">Свернуть ↑</button></div>
+        <div class="search-wrap"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Найти подарок" autocomplete="off" aria-label="Найти подарок"></div>
+        <label class="sort-row">Сортировка <select id="sort"><option value="name">По названию</option><option value="count-desc">Больше лотов</option><option value="count-asc">Меньше лотов</option></select></label>
+        <div id="gift-list" class="gift-list" aria-live="polite"></div>
+      </div>
     </section>
     <section id="filter-panel" class="filter-panel" aria-labelledby="filter-title" hidden>
       <div class="filter-heading"><div><p class="eyebrow">УВЕДОМЛЕНИЯ О НОВЫХ ЛОТАХ</p><h2 id="filter-title">Фильтры подарка</h2><p id="filter-gift-name"></p></div><button id="filter-close" type="button" aria-label="Закрыть фильтры">×</button></div>
       <div class="trait-preview"><div class="preview-art" id="preview-art"><div id="preview-pattern" class="preview-pattern"></div><img id="preview-image" alt=""></div><div class="preview-copy"><span>ПРЕДПРОСМОТР</span><strong id="preview-backdrop-name">Любой фон</strong><small id="preview-pattern-name">Любой узор</small></div></div>
+      <fieldset class="currency-choice"><legend>Показывать лоты</legend><label><input type="radio" name="currency" value="all" checked><span>Все</span></label><label><input type="radio" name="currency" value="ton"><span>Только TON</span></label><label><input type="radio" name="currency" value="stars"><span>Только Stars</span></label></fieldset>
       <div class="price-grid"><label>Цена до · TON<input id="max-ton" type="number" min="0" step="any" inputmode="decimal" placeholder="Любая"></label><label>Цена до · Stars<input id="max-stars" type="number" min="0" step="any" inputmode="decimal" placeholder="Любая"></label></div>
       <div class="trait-fields"><div><span class="trait-label">Фон</span><button id="backdrop-picker" class="picker-trigger" type="button" disabled><span id="backdrop-value">Любой фон</span><span aria-hidden="true">⌄</span></button></div><div><span class="trait-label">Узор</span><button id="pattern-picker" class="picker-trigger" type="button" disabled><span id="pattern-value">Любой узор</span><span aria-hidden="true">⌄</span></button></div></div>
       <p class="filter-hint">Если заданы оба порога цены, подойдёт лот с TON или Stars ниже соответствующего порога.</p>
       <div class="filter-actions"><button id="filter-clear" type="button">Сбросить</button><button id="filter-save" type="button">Сохранить фильтры</button></div>
     </section>
+    <section id="recent-section" class="recent-section" aria-labelledby="recent-title"><div class="section-title"><div><p class="eyebrow">МАРКЕТ TELEGRAM</p><h2 id="recent-title">Недавние лоты</h2></div><span id="recent-updated" class="total">Обновление…</span></div><p class="recent-help">Новые объявления появляются здесь после проверки ботом. Данные обновляются по мере работы сканера.</p><div id="recent-list" class="recent-list" aria-live="polite"><p class="empty">Загружаем недавние объявления…</p></div></section>
     <div id="static-actions" class="static-actions" hidden><span>Настройки готовы? Отправь их боту.</span><button id="static-apply" type="button">Применить в боте</button></div>
     <div id="picker-overlay" class="picker-overlay" hidden><div class="picker-shade"></div><section class="picker-sheet" role="dialog" aria-modal="true" aria-labelledby="picker-title"><button id="picker-grip" class="picker-grip" type="button" aria-label="Потяни вниз или нажми, чтобы закрыть"><span class="picker-handle"></span></button><header class="picker-head"><div><p class="eyebrow">ВЫБОР АТРИБУТА</p><h2 id="picker-title">Фон</h2></div><button id="picker-close" type="button" aria-label="Закрыть выбор">×</button></header><label class="picker-search"><span aria-hidden="true">⌕</span><input id="picker-query" type="search" placeholder="Найти вариант" autocomplete="off"></label><div id="picker-list" class="picker-list"></div></section></div>
     <footer>МАРКЕТ / ТРЕКЕР <span>НАСТРОЙКИ ЧЕРЕЗ TELEGRAM</span></footer>
