@@ -463,14 +463,14 @@ async def seller_details(client: TelegramClient, gift, users: list, chats: list)
 
 
 def record_listings(db: sqlite3.Connection, gift_id: int, gifts: list, seed_only: bool = False) -> list:
-    """Seed each collection silently; return new or repriced listings thereafter."""
+    """Seed each collection silently; return only newly listed gifts thereafter."""
     seeded = not seed_only and db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (gift_id,)).fetchone()
     changed = []
     with db:
         for gift in gifts:
             price = format_prices(gift.resell_amount)
             old = db.execute("SELECT price FROM listings WHERE gift_id = ? AND slug = ?", (gift_id, gift.slug)).fetchone()
-            if seeded and (old is None or old[0] != price):
+            if seeded and old is None:
                 changed.append(gift)
             db.execute("INSERT OR REPLACE INTO listings VALUES (?, ?, ?)", (gift_id, gift.slug, price))
         if not seed_only:
@@ -554,7 +554,7 @@ def welcome_menu(db: sqlite3.Connection, user_id: int, site_url: str | None = No
     if site_url:
         buttons.append([Button.inline("🌐 Открыть мини‑апп", b"app")])
     buttons.append([Button.inline("✖ Закрыть меню", b"close")])
-    text = ("👋 Привет! Я слежу за новыми лотами и изменением цен на маркете подарков Telegram.\n\n"
+    text = ("👋 Привет! Я слежу за новыми лотами на маркете подарков Telegram.\n\n"
             "Выбери подарки, цену, фон и узор — подходящие объявления со ссылкой пришлю сюда, в чат. "
             "Имя продавца покажу, когда оно доступно в Telegram.\n\n"
             f"Сейчас отслеживается: {following}.")

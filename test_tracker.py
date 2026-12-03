@@ -43,11 +43,12 @@ class TrackerTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
-    def test_seed_new_and_repriced(self):
+    def test_seed_and_only_new_listings_alert(self):
         self.assertEqual(record_listings(self.db, 1, [gift()]), [])
         self.assertEqual(record_listings(self.db, 1, [gift()]), [])
         self.assertEqual(len(record_listings(self.db, 1, [gift("Test-2")])), 1)
-        self.assertEqual(len(record_listings(self.db, 1, [gift(price=2_000_000_000)])), 1)
+        self.assertEqual(record_listings(self.db, 1, [gift(price=2_000_000_000)]), [])
+        self.assertEqual(self.db.execute("SELECT price FROM listings WHERE gift_id = 1 AND slug = 'Test-1'").fetchone()[0], "2 TON")
 
     def test_seed_fetches_remaining_pages_before_alerts(self):
         self.assertTrue(tracker.continue_resale_pages(False, True, "next-page"))
