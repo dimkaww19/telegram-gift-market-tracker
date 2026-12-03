@@ -734,7 +734,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                 last_catalog_refresh = time.monotonic()
                 LOG.info("Каталог обновлён: %d коллекций", len(gifts))
             except Exception:
-                LOG.exception("Could not refresh gift catalog")
+                LOG.exception("Не удалось обновить каталог подарков")
         all_on_users = {row[0] for row in db.execute(
             "SELECT s.user_id FROM subscribers s JOIN user_settings u ON u.user_id = s.user_id WHERE u.key = 'all' AND u.value = '1'")}
         selected = {row[0] for row in db.execute(
@@ -776,7 +776,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                                                ((user_id, base.id, gift.slug, message) for user_id in recipients))
                                 db.commit()
                         except Exception:
-                            LOG.exception("Failed to prepare alert for %s; it will be retried on next scan", gift.slug)
+                            LOG.exception("Не удалось подготовить уведомление для %s; повторим при следующей проверке", gift.slug)
                             db.execute("DELETE FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug))
                             db.commit()
                     offset = result.next_offset or ""
@@ -803,7 +803,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                             base.id, delay, type(exc).__name__)
             except Exception:
                 errors += 1
-                LOG.exception("Scan failed for gift %s", base.id)
+                LOG.exception("Ошибка проверки подарка %s", base.id)
             await asyncio.sleep(config.poll_seconds)
             if time.monotonic() - last_status >= 30:
                 LOG.info(status_line(db, len(gifts), len(targets), len(checked & {g.id for g in targets}),
@@ -812,7 +812,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
         try:
             await asyncio.to_thread(publish_recent_feed, recent_feed_payload(db))
         except Exception:
-            LOG.exception("Could not publish recent listings feed")
+            LOG.exception("Не удалось обновить ленту новых лотов")
 
 
 async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> int:
@@ -822,16 +822,16 @@ async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> int:
         try:
             await bot.send_message(user_id, message, parse_mode="html", link_preview=True)
         except UserIsBlockedError:
-            LOG.info("User %s blocked the bot; subscription paused", user_id)
+            LOG.info("Пользователь %s заблокировал бота; подписка остановлена", user_id)
             db.execute("DELETE FROM subscribers WHERE user_id = ?", (user_id,))
             db.execute("DELETE FROM pending_alerts WHERE user_id = ?", (user_id,))
             db.commit()
         except FloodWaitError as exc:
-            LOG.warning("Telegram alert rate limit: sleeping %s seconds", exc.seconds)
+            LOG.warning("Telegram ограничил рассылку: пауза %s секунд", exc.seconds)
             await asyncio.sleep(exc.seconds + 1)
             return sent
         except Exception:
-            LOG.exception("Could not send alert to %s for %s; will retry", user_id, slug)
+            LOG.exception("Не удалось отправить лот %s пользователю %s; повторим позже", slug, user_id)
             return sent
         else:
             db.execute("DELETE FROM pending_alerts WHERE user_id = ? AND gift_id = ? AND slug = ?", (user_id, gift_id, slug))
