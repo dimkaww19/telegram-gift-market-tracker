@@ -22,7 +22,6 @@ from telethon.tl.functions.payments import GetResaleStarGiftsRequest, GetStarGif
 LOG = logging.getLogger("gift_tracker")
 DB_PATH = Path("tracker.sqlite3")
 IMAGE_DIR = Path(__file__).parent / "gift_images"
-LOT_IMAGE_DIR = IMAGE_DIR / "lots"
 PATTERN_DIR = Path(__file__).parent / "pattern_images"
 LOCK_PATH = Path(__file__).parent / "tracker.lock"
 PAGE_SIZE = 8
@@ -254,15 +253,6 @@ def image_path(gift_id: int) -> Path | None:
     return None
 
 
-def lot_image_path(slug: str) -> Path | None:
-    stem = re.sub(r"[^A-Za-z0-9_-]", "_", slug)
-    for extension in ("webp", "png", "jpg", "gif"):
-        path = LOT_IMAGE_DIR / f"{stem}.{extension}"
-        if path.is_file():
-            return path
-    return None
-
-
 def pattern_path(pattern_id: int) -> Path | None:
     for extension in ("webp", "png", "jpg", "gif"):
         path = PATTERN_DIR / f"{pattern_id}.{extension}"
@@ -329,31 +319,6 @@ async def cache_pattern_image(client: TelegramClient, pattern_id: int, document)
     return None
 
 
-async def cache_unique_image(client: TelegramClient, gift) -> Path | None:
-    """Try the model image of a particular unique gift for its alert preview."""
-    if existing := lot_image_path(gift.slug):
-        return existing
-    model = next((attr for attr in getattr(gift, "attributes", None) or []
-                  if isinstance(attr, types.StarGiftAttributeModel)), None)
-    if model is None:
-        return None
-    document = model.document
-    thumbs = [thumb for thumb in getattr(document, "thumbs", None) or []
-              if isinstance(thumb, (types.PhotoSize, types.PhotoCachedSize))]
-    thumbs.sort(key=lambda thumb: getattr(thumb, "size", 0), reverse=True)
-    LOT_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-    for thumb in [*thumbs, None]:
-        if thumb is None and getattr(document, "mime_type", "") not in ("image/webp", "image/png", "image/jpeg", "image/gif"):
-            break
-        data = await client.download_media(document, file=bytes, thumb=thumb)
-        if data and (extension := image_extension(data)):
-            stem = re.sub(r"[^A-Za-z0-9_-]", "_", gift.slug)
-            path = LOT_IMAGE_DIR / f"{stem}.{extension}"
-            path.write_bytes(data)
-            return path
-    return None
-
-
 def format_prices(amounts: list) -> str:
     prices = []
     for amount in amounts or []:
@@ -405,11 +370,19 @@ def alert_text(gift, users: list, chats: list) -> str:
     title = html.escape(gift.title)
     slug = html.escape(gift.slug, quote=True)
     url = f"https://t.me/nft/{slug}"
-    return (f"🎁 <b>{title} #{gift.num}</b>\n"
-            f'🔗 <a href="{url}">Посмотреть подарок</a>\n'
-            f"<code>{url}</code>\n\n"
-            f"👤 Продавец: {seller_label(gift, users, chats)}\n"
-            f"💰 Цена: {html.escape(format_prices(gift.resell_amount))}")
+    lines = [f"🎁 <b>{title} #{gift.num}</b> · на продаже",
+             f"👤 Владелец: {seller_label(gift, users, chats)}",
+             f"💰 Цена: {html.escape(format_prices(gift.resell_amount))}"]
+    attributes = getattr(gift, "attributes", None) or []
+    traits = [("Модель", types.StarGiftAttributeModel),
+              ("Фон", types.StarGiftAttributeBackdrop),
+              ("Узор", types.StarGiftAttributePattern)]
+    details = [f"{label}: {html.escape(attr.name)}" for label, kind in traits
+               if (attr := next((a for a in attributes if isinstance(a, kind)), None))]
+    if details:
+        lines.append(" · ".join(details))
+    lines.append(f"🔗 Объявление: {url}")
+    return "\n".join(lines)
 
 
 def public_seller(gift, users: list, chats: list) -> str:
@@ -473,9 +446,9 @@ async def seller_details(client: TelegramClient, gift, users: list, chats: list)
     return gift, users, chats
 
 
-def record_listings(db: sqlite3.Connection, gift_id: int, gifts: list) -> list:
+def record_listings(db: sqlite3.Connection, gift_id: int, gifts: list, seed_only: bool = False) -> list:
     """Seed each collection silently; return new or repriced listings thereafter."""
-    seeded = db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (gift_id,)).fetchone()
+    seeded = not seed_only and db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (gift_id,)).fetchone()
     changed = []
     with db:
         for gift in gifts:
@@ -486,6 +459,11 @@ def record_listings(db: sqlite3.Connection, gift_id: int, gifts: list) -> list:
             db.execute("INSERT OR REPLACE INTO listings VALUES (?, ?, ?)", (gift_id, gift.slug, price))
         db.execute("INSERT OR IGNORE INTO seeded VALUES (?)", (gift_id,))
     return changed
+
+
+def continue_resale_pages(was_seeded: bool, known: bool, next_offset: str) -> bool:
+    """Seed all available pages; later stop once a known listing is reached."""
+    return bool(next_offset) and (not was_seeded or not known)
 
 
 async def catalog(client: TelegramClient) -> list:
@@ -735,13 +713,13 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                 continue
             try:
                 offset = ""
+                was_seeded = bool(db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (base.id,)).fetchone())
                 for page in range(5):
                     result = await client(GetResaleStarGiftsRequest(gift_id=base.id, offset=offset, limit=100))
                     known = any(db.execute("SELECT 1 FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug)).fetchone() for gift in result.gifts)
-                    was_seeded = bool(db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (base.id,)).fetchone())
                     new_slugs = {gift.slug for gift in result.gifts if was_seeded and not db.execute(
                         "SELECT 1 FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug)).fetchone()}
-                    for gift in record_listings(db, base.id, result.gifts):
+                    for gift in record_listings(db, base.id, result.gifts, seed_only=not was_seeded):
                         recipients = recipients_for(db, base.id, gift, all_on_users)
                         if not recipients and gift.slug not in new_slugs:
                             continue
@@ -750,10 +728,6 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                             if gift.slug in new_slugs:
                                 record_recent_listing(db, base.id, detailed_gift, users, chats)
                             if recipients:
-                                try:
-                                    await cache_unique_image(client, detailed_gift)
-                                except Exception:
-                                    LOG.debug("Could not cache unique gift image for %s", gift.slug, exc_info=True)
                                 message = alert_text(detailed_gift, users, chats)
                                 db.executemany("INSERT OR REPLACE INTO pending_alerts VALUES (?, ?, ?, ?)",
                                                ((user_id, base.id, gift.slug, message) for user_id in recipients))
@@ -763,7 +737,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                             db.execute("DELETE FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug))
                             db.commit()
                     offset = result.next_offset or ""
-                    if not was_seeded or known or not offset:
+                    if not continue_resale_pages(was_seeded, known, offset):
                         break
                 else:
                     LOG.warning("Hit five-page scan limit for gift %s", base.id)
@@ -791,18 +765,7 @@ async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> None:
     rows = db.execute("SELECT user_id, gift_id, slug, text FROM pending_alerts ORDER BY rowid LIMIT 50").fetchall()
     for user_id, gift_id, slug, message in rows:
         try:
-            sent = False
-            for image in filter(None, (lot_image_path(slug), image_path(gift_id))):
-                try:
-                    await bot.send_file(user_id, image, caption=message, parse_mode="html")
-                    sent = True
-                    break
-                except (FloodWaitError, UserIsBlockedError):
-                    raise
-                except Exception:
-                    LOG.warning("Could not send gift image for %s; trying fallback", slug, exc_info=True)
-            if not sent:
-                await bot.send_message(user_id, message, parse_mode="html", link_preview=False)
+            await bot.send_message(user_id, message, parse_mode="html", link_preview=True)
         except UserIsBlockedError:
             LOG.info("User %s blocked the bot; subscription paused", user_id)
             db.execute("DELETE FROM subscribers WHERE user_id = ?", (user_id,))
@@ -818,9 +781,6 @@ async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> None:
         else:
             db.execute("DELETE FROM pending_alerts WHERE user_id = ? AND gift_id = ? AND slug = ?", (user_id, gift_id, slug))
             db.commit()
-            if not db.execute("SELECT 1 FROM pending_alerts WHERE slug = ?", (slug,)).fetchone():
-                if image := lot_image_path(slug):
-                    image.unlink(missing_ok=True)
 
 
 async def main() -> None:

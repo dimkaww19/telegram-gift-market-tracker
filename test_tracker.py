@@ -49,6 +49,16 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(len(record_listings(self.db, 1, [gift("Test-2")])), 1)
         self.assertEqual(len(record_listings(self.db, 1, [gift(price=2_000_000_000)])), 1)
 
+    def test_seed_fetches_remaining_pages_before_alerts(self):
+        self.assertTrue(tracker.continue_resale_pages(False, True, "next-page"))
+        self.assertTrue(tracker.continue_resale_pages(False, False, "next-page"))
+        self.assertFalse(tracker.continue_resale_pages(True, True, "next-page"))
+        self.assertFalse(tracker.continue_resale_pages(False, False, ""))
+        self.assertEqual(record_listings(self.db, 1, [gift("First-1")], seed_only=True), [])
+        self.assertEqual(record_listings(self.db, 1, [gift("Second-1")], seed_only=True), [])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM listings WHERE gift_id = 1").fetchone()[0], 2)
+        self.assertEqual(record_listings(self.db, 1, [gift("Third-1")]), [gift("Third-1")])
+
     def test_price_and_links(self):
         self.assertEqual(format_prices([types.StarsTonAmount(1_500_000_000), types.StarsAmount(100, 0)]), "1.5 TON / 100 Stars")
         self.assertEqual(format_prices([types.StarsTonAmount(10_000_000_000)]), "10 TON")
@@ -56,8 +66,10 @@ class TrackerTests(unittest.TestCase):
         text = alert_text(gift(), [user], [])
         self.assertIn("https://t.me/nft/Test-1", text)
         self.assertIn("https://t.me/seller", text)
-        self.assertLess(text.index("Посмотреть подарок"), text.index("Продавец:"))
-        self.assertLess(text.index("Продавец:"), text.index("Цена:"))
+        self.assertIn("Объявление: https://t.me/nft/Test-1", text)
+        self.assertNotIn("<code>", text)
+        self.assertLess(text.index("Владелец:"), text.index("Цена:"))
+        self.assertLess(text.index("Цена:"), text.index("Объявление:"))
 
     def test_collectible_username(self):
         user = SimpleNamespace(id=42, username=None, usernames=[types.Username("collectible", active=True)], first_name="Seller", last_name="")
@@ -201,24 +213,6 @@ class TrackerTests(unittest.TestCase):
 
 
 class SellerDetailsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_caches_unique_gift_model_preview(self):
-        class FakeClient:
-            async def download_media(self, document, file, thumb):
-                return b"RIFF\x00\x00\x00\x00WEBPsample"
-
-        with tempfile.TemporaryDirectory() as temp:
-            old_dir = tracker.LOT_IMAGE_DIR
-            tracker.LOT_IMAGE_DIR = Path(temp)
-            try:
-                model = types.StarGiftAttributeModel("Model", SimpleNamespace(thumbs=[], mime_type="image/webp"),
-                                                     types.StarGiftAttributeRarityRare())
-                candidate = SimpleNamespace(slug="Test-1", attributes=[model])
-                path = await tracker.cache_unique_image(FakeClient(), candidate)
-                self.assertEqual(path, Path(temp) / "Test-1.webp")
-                self.assertTrue(path.is_file())
-            finally:
-                tracker.LOT_IMAGE_DIR = old_dir
-
     async def test_caches_telegram_catalog_image(self):
         class FakeClient:
             async def download_media(self, sticker, file, thumb):
