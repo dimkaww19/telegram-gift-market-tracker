@@ -58,12 +58,21 @@ class MiniAppTests(unittest.TestCase):
                     with urllib.request.urlopen(request) as response:
                         self.assertTrue(json.load(response)["ok"])
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
-                        self.assertEqual(json.load(response)["selected"], [123])
+                        self.assertEqual(json.load(response)["selected"], ["123"])
                     request = urllib.request.Request(base + "/api/watch", data=json.dumps({"mode": "all_currency", "currency": "stars"}).encode(), headers={**auth, "Content-Type": "application/json"})
                     with urllib.request.urlopen(request) as response:
                         self.assertTrue(json.load(response)["ok"])
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
                         self.assertEqual(json.load(response)["all_currency"], "stars")
+                    request = urllib.request.Request(base + "/api/watch", data=json.dumps({"mode": "all_limits", "all_max_ton": "7", "all_max_stars": "125"}).encode(), headers={**auth, "Content-Type": "application/json"})
+                    with urllib.request.urlopen(request) as response:
+                        self.assertTrue(json.load(response)["ok"])
+                    with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
+                        self.assertEqual(json.load(response)["all_max_stars"], "125")
+                    request = urllib.request.Request(base + "/api/watch", data=json.dumps({"mode": "all_limits", "all_max_stars": "124"}).encode(), headers={**auth, "Content-Type": "application/json"})
+                    with self.assertRaises(urllib.error.HTTPError) as invalid:
+                        urllib.request.urlopen(request)
+                    self.assertEqual(invalid.exception.code, 400)
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/attributes?id=123", headers=auth)) as response:
                         self.assertEqual(json.load(response)["backdrops"][0]["name"], "Emerald")
                     with urllib.request.urlopen(base + "/patterns/20") as response:

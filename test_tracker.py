@@ -173,13 +173,44 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(recipients_for(self.db, 1, stars_gift, {42}), [42, 77])
         self.assertEqual(recipients_for(self.db, 2, stars_gift, {42}), [42])
 
+    def test_all_gifts_price_limits_and_minimums(self):
+        register_subscriber(self.db, 42)
+        save_setting(self.db, "all", "1", user_id=42)
+        tracker.save_all_currency(self.db, 42, "stars")
+        with self.assertRaisesRegex(ValueError, "125 Stars"):
+            tracker.save_all_limits(self.db, 42, {"all_max_stars": "124"})
+        with self.assertRaisesRegex(ValueError, "7 TON"):
+            tracker.save_all_limits(self.db, 42, {"all_max_ton": "6"})
+        tracker.save_all_limits(self.db, 42, {"all_max_stars": "125", "all_max_ton": "7"})
+        candidate = gift()
+        candidate.resell_amount = [types.StarsAmount(126, 0)]
+        self.assertEqual(recipients_for(self.db, 1, candidate, {42}), [])
+        candidate.resell_amount = [types.StarsAmount(100, 0)]
+        self.assertEqual(recipients_for(self.db, 1, candidate, {42}), [42])
+
+    def test_large_gift_id_round_trips_as_string(self):
+        gift_id = 6000000000000000001
+        gifts = [SimpleNamespace(id=gift_id, title="Large ID")]
+        register_subscriber(self.db, 42)
+        self.db.execute("INSERT INTO user_watched VALUES (?, ?)", (42, gift_id))
+        self.db.commit()
+        url = tracker.webapp_start_url(self.db, gifts, 42, "https://example.com/market")
+        encoded = url.split("state=", 1)[1]
+        import base64
+        snapshot = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        self.assertEqual(snapshot["selected"], [str(gift_id)])
+        tracker.apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": False,
+            "all_currency": "stars", "all_max_stars": "125", "selected": [str(gift_id)], "filters": {}}))
+        self.assertEqual(watched_ids(self.db, 42), {gift_id})
+        self.assertEqual(tracker.all_limits_for(self.db, 42)["all_max_stars"], "125")
+
     def test_status_line_reports_clear_counts(self):
         record_listings(self.db, 1, [gift()])
         line = tracker.status_line(self.db, 125, 10, 3, 2, 1, 0, 0)
         self.assertIn("СОСТОЯНИЕ: работает", line)
-        self.assertIn("проверено: 3/10", line)
-        self.assertIn("лотов в базе: 1", line)
-        self.assertIn("отправлено: 1", line)
+        self.assertIn("\n  Проверено: 3/10", line)
+        self.assertIn("\n  Лотов в базе: 1", line)
+        self.assertIn("\n  Отправлено: 1", line)
 
     def test_price_backdrop_and_pattern_filters(self):
         candidate = gift(price=2_000_000_000)
@@ -249,12 +280,15 @@ class SellerDetailsTests(unittest.IsolatedAsyncioTestCase):
         try:
             init_db(db)
             db.execute("INSERT INTO pending_alerts VALUES (42, 1, 'Test-1', 'https://t.me/nft/Test-1')")
+            db.execute("INSERT INTO pending_alerts VALUES (42, 1, 'Test-2', 'https://t.me/nft/Test-2')")
             db.commit()
             bot = FakeBot()
-            await tracker.deliver_pending(bot, db)
+            sent = await tracker.deliver_pending(bot, db, target=(1, "Test-2"))
+            self.assertEqual(sent, 1)
             self.assertEqual(bot.sent[0], 42)
+            self.assertIn("Test-2", bot.sent[1])
             self.assertTrue(bot.sent[2]["link_preview"])
-            self.assertEqual(db.execute("SELECT count(*) FROM pending_alerts").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT slug FROM pending_alerts").fetchone()[0], "Test-1")
         finally:
             db.close()
 

@@ -194,6 +194,13 @@ body {
 .global-currency legend { padding: 0 6px; margin-left: 1px; color: var(--muted); font-size: 11px; font-weight: 700; }
 .global-currency label { flex: 1 1 110px; }
 .global-currency span { text-align: center; white-space: nowrap; }
+.global-price { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0 0 14px; padding: 0 14px 14px; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 14px 14px; background: var(--surface); }
+.global-currency { margin-bottom: 0; border-radius: 14px 14px 0 0; }
+.global-price label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; font-weight: 700; }
+.global-price input { box-sizing: border-box; width: 100%; padding: 11px 12px; border: 1px solid var(--line); border-radius: 9px; outline: none; background: var(--field); color: var(--text); font: inherit; font-size: 14px; transition: border-color .2s, opacity .2s; }
+.global-price input:focus { border-color: var(--accent); }
+.global-price input:disabled { opacity: .42; cursor: not-allowed; }
+.global-price small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; line-height: 1.4; }
 .filter-panel input:disabled { opacity: .46; cursor: not-allowed; }
 .recent-section { margin: 40px 0 12px; padding-top: 28px; border-top: 1px solid var(--line); }
 .recent-help { margin: 0 0 16px; color: var(--muted); font-size: 12px; line-height: 1.5; }

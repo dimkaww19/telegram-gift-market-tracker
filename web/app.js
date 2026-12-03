@@ -7,6 +7,8 @@ let staticState = null;
 const previewState = {
   all: false,
   all_currency: "all",
+  all_max_ton: "",
+  all_max_stars: "",
   selected: ["1"],
   listings: 529,
   filters: {},
@@ -21,6 +23,8 @@ const list = document.getElementById("gift-list");
 const search = document.getElementById("search");
 const all = document.getElementById("watch-all");
 const globalCurrency = document.getElementById("global-currency");
+const globalMaxTon = document.getElementById("all-max-ton");
+const globalMaxStars = document.getElementById("all-max-stars");
 const notice = document.getElementById("notice");
 const sort = document.getElementById("sort");
 const panel = document.getElementById("filter-panel");
@@ -92,6 +96,18 @@ function showNotice(message) {
   notice.hidden = !message;
 }
 
+function readGlobalLimits() {
+  const ton = globalMaxTon.value.trim();
+  const stars = globalMaxStars.value.trim();
+  if (ton && (!/^\d+(?:\.\d{1,9})?$/.test(ton) || Number(ton) < 7 || !Number.isFinite(Number(ton)))) {
+    throw new Error("Цена до TON должна быть не меньше 7.");
+  }
+  if (stars && (!/^\d+$/.test(stars) || Number(stars) < 125 || !Number.isSafeInteger(Number(stars)))) {
+    throw new Error("Цена до Stars должна быть целым числом не меньше 125.");
+  }
+  return { max_ton: ton, max_stars: stars };
+}
+
 async function api(path, body) {
   if (isStaticSite) {
     if (path.startsWith("/api/attributes")) {
@@ -101,6 +117,10 @@ async function api(path, body) {
     if (path === "/api/watch") {
       if (body.mode === "all") staticState.all = body.enabled;
       if (body.mode === "all_currency") staticState.all_currency = body.currency;
+      if (body.mode === "all_limits") {
+        staticState.all_max_ton = body.max_ton;
+        staticState.all_max_stars = body.max_stars;
+      }
       if (body.mode === "gift") {
         staticState.all = false;
         const selected = new Set(staticState.selected.map(String));
@@ -133,6 +153,10 @@ async function api(path, body) {
     if (path === "/api/watch") {
       if (body.mode === "all") previewState.all = body.enabled;
       if (body.mode === "all_currency") previewState.all_currency = body.currency;
+      if (body.mode === "all_limits") {
+        previewState.all_max_ton = body.max_ton;
+        previewState.all_max_stars = body.max_stars;
+      }
       if (body.mode === "gift") {
         previewState.all = false;
         const selected = new Set(previewState.selected);
@@ -169,6 +193,10 @@ function render() {
   const allCurrency = ["all", "ton", "stars"].includes(state.all_currency) ? state.all_currency : "all";
   globalCurrency.querySelector(`input[value="${allCurrency}"]`).checked = true;
   globalCurrency.querySelectorAll("input").forEach(input => { input.disabled = busy; });
+  globalMaxTon.value = state.all_max_ton || "";
+  globalMaxStars.value = state.all_max_stars || "";
+  globalMaxTon.disabled = busy || allCurrency === "stars";
+  globalMaxStars.disabled = busy || allCurrency === "ton";
   const query = search.value.trim().toLocaleLowerCase("ru");
   const gifts = state.gifts.filter(g => g.name.toLocaleLowerCase("ru").includes(query));
   if (sort.value === "count-desc") gifts.sort((a, b) => b.count - a.count);
@@ -558,6 +586,19 @@ all.addEventListener("change", () => change({ mode: "all", enabled: all.checked 
 globalCurrency.addEventListener("change", event => {
   if (event.target.name === "all-currency") change({ mode: "all_currency", currency: event.target.value });
 });
+async function saveGlobalLimits() {
+  try {
+    const limits = readGlobalLimits();
+    await api("/api/watch", { mode: "all_limits", ...limits });
+    state.all_max_ton = limits.max_ton;
+    state.all_max_stars = limits.max_stars;
+    showNotice(isStaticSite ? "Предел цены готов. Нажми «Применить в боте», чтобы сохранить его." : "Предел цены сохранён.");
+  } catch (error) {
+    showNotice(error.message);
+  }
+}
+globalMaxTon.addEventListener("change", saveGlobalLimits);
+globalMaxStars.addEventListener("change", saveGlobalLimits);
 openCatalogButton.addEventListener("click", () => setCatalogOpen(!catalogOpen));
 document.getElementById("close-catalog").addEventListener("click", () => setCatalogOpen(false));
 search.addEventListener("input", () => { closeFilters(); render(); });
@@ -574,16 +615,27 @@ document.getElementById("static-apply").addEventListener("click", () => {
     showNotice("Открой мини‑апп через кнопку в чате с ботом, чтобы применить настройки.");
     return;
   }
+  try {
+    const limits = readGlobalLimits();
+    staticState.all_max_ton = limits.max_ton;
+    staticState.all_max_stars = limits.max_stars;
+  } catch (error) {
+    showNotice(error.message);
+    return;
+  }
   const filters = Object.fromEntries(Object.entries(staticState.filters).filter(([, values]) =>
     values && (values.max_ton || values.max_stars || values.backdrop_id || values.pattern_id ||
       (values.currency && values.currency !== "all"))));
   const payload = JSON.stringify({ v: 1, all: staticState.all, all_currency: staticState.all_currency || "all",
-    selected: staticState.selected.map(Number), filters });
+    all_max_ton: staticState.all_max_ton || "", all_max_stars: staticState.all_max_stars || "",
+    selected: staticState.selected.map(String), filters });
   if (new TextEncoder().encode(payload).length > 4096) {
     showNotice("Слишком много фильтров для одной отправки. Уменьши их число и попробуй снова.");
     return;
   }
-  webapp.sendData(payload);
+  showNotice("Отправляем настройки боту…");
+  try { webapp.sendData(payload); }
+  catch (error) { showNotice(`Не удалось отправить настройки: ${error.message}`); }
 });
 document.getElementById("picker-close").addEventListener("click", () => closePicker());
 document.querySelector(".picker-shade").addEventListener("click", () => closePicker());
@@ -642,6 +694,7 @@ if (isStaticSite) {
       if (encoded) saved = JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")));
     } catch (_) { /* Opened without a state snapshot */ }
     staticState = { all: !!saved.all, all_currency: ["all", "ton", "stars"].includes(saved.all_currency) ? saved.all_currency : "all",
+      all_max_ton: String(saved.all_max_ton || ""), all_max_stars: String(saved.all_max_stars || ""),
       selected: Array.isArray(saved.selected) ? saved.selected.map(String) : [],
       filters: saved.filters && typeof saved.filters === "object" ? saved.filters : {},
       gifts: catalog.gifts || [], listings: 0 };
