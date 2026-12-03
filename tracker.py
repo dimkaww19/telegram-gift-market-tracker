@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,7 +22,38 @@ LOG = logging.getLogger("gift_tracker")
 DB_PATH = Path("tracker.sqlite3")
 IMAGE_DIR = Path(__file__).parent / "gift_images"
 PATTERN_DIR = Path(__file__).parent / "pattern_images"
+LOCK_PATH = Path(__file__).parent / "tracker.lock"
 PAGE_SIZE = 8
+
+
+@contextmanager
+def single_instance(path: Path = LOCK_PATH):
+    """Keep the Telegram SQLite sessions owned by one tracker process."""
+    lock_file = path.open("a+b")
+    try:
+        if lock_file.seek(0, os.SEEK_END) == 0:
+            lock_file.write(b"1")
+            lock_file.flush()
+        lock_file.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Бот уже запущен. Закрой другое окно трекера перед повторным запуском.") from exc
+        try:
+            yield
+        finally:
+            lock_file.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_file.close()
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
@@ -1005,4 +1037,14 @@ async def main() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    asyncio.run(main())
+    try:
+        with single_instance():
+            asyncio.run(main())
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
+    except sqlite3.OperationalError as exc:
+        if "database is locked" in str(exc).lower():
+            raise SystemExit("Telegram-сессия занята другим процессом. Закрой его и запусти бот снова.") from None
+        raise
+    except KeyboardInterrupt:
+        pass

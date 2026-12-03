@@ -26,6 +26,16 @@ class TrackerTests(unittest.TestCase):
         }, clear=True):
             self.assertIsNone(tracker.load_config().owner_id)
 
+    def test_second_tracker_cannot_lock_same_sessions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            lock_path = Path(temp) / "tracker.lock"
+            with tracker.single_instance(lock_path):
+                with self.assertRaisesRegex(RuntimeError, "уже запущен"):
+                    with tracker.single_instance(lock_path):
+                        pass
+            with tracker.single_instance(lock_path):
+                pass
+
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
         init_db(self.db)

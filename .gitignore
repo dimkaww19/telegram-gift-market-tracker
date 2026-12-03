@@ -5,6 +5,7 @@ __pycache__/
 .tmp_frames/
 tracker.sqlite3
 tracker.sqlite3-*
+tracker.lock
 tools/
 gift_images/
 pattern_images/

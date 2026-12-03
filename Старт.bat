@@ -38,6 +38,11 @@ if errorlevel 1 (
 )
 
 python tracker.py
+set "TRACKER_EXIT=%errorlevel%"
 echo.
-echo Tracker stopped. Check the message above if it exited unexpectedly.
+if "%TRACKER_EXIT%"=="0" (
+    echo Tracker stopped.
+) else (
+    echo The tracker could not start or stopped with an error. Read the message above.
+)
 pause
