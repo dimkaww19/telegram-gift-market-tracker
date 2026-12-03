@@ -371,6 +371,7 @@ def alert_text(gift, users: list, chats: list) -> str:
     slug = html.escape(gift.slug, quote=True)
     url = f"https://t.me/nft/{slug}"
     lines = [f"🎁 <b>{title} #{gift.num}</b> · на продаже",
+             f"🔗 Объявление: {url}",
              f"👤 Владелец: {seller_label(gift, users, chats)}",
              f"💰 Цена: {html.escape(format_prices(gift.resell_amount))}"]
     attributes = getattr(gift, "attributes", None) or []
@@ -381,7 +382,6 @@ def alert_text(gift, users: list, chats: list) -> str:
                if (attr := next((a for a in attributes if isinstance(a, kind)), None))]
     if details:
         lines.append(" · ".join(details))
-    lines.append(f"🔗 Объявление: {url}")
     return "\n".join(lines)
 
 

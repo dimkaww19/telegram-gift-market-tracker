@@ -68,8 +68,8 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("https://t.me/seller", text)
         self.assertIn("Объявление: https://t.me/nft/Test-1", text)
         self.assertNotIn("<code>", text)
+        self.assertLess(text.index("Объявление:"), text.index("Владелец:"))
         self.assertLess(text.index("Владелец:"), text.index("Цена:"))
-        self.assertLess(text.index("Цена:"), text.index("Объявление:"))
 
     def test_collectible_username(self):
         user = SimpleNamespace(id=42, username=None, usernames=[types.Username("collectible", active=True)], first_name="Seller", last_name="")
