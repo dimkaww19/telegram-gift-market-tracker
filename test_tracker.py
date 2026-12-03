@@ -216,6 +216,24 @@ class TrackerTests(unittest.TestCase):
 
 
 class SellerDetailsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_alert_uses_telegram_link_preview(self):
+        class FakeBot:
+            async def send_message(self, user_id, message, **kwargs):
+                self.sent = (user_id, message, kwargs)
+
+        db = sqlite3.connect(":memory:")
+        try:
+            init_db(db)
+            db.execute("INSERT INTO pending_alerts VALUES (42, 1, 'Test-1', 'https://t.me/nft/Test-1')")
+            db.commit()
+            bot = FakeBot()
+            await tracker.deliver_pending(bot, db)
+            self.assertEqual(bot.sent[0], 42)
+            self.assertTrue(bot.sent[2]["link_preview"])
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_alerts").fetchone()[0], 0)
+        finally:
+            db.close()
+
     async def test_caches_telegram_catalog_image(self):
         class FakeClient:
             async def download_media(self, sticker, file, thumb):
