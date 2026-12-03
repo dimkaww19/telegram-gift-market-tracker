@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101513">
+  <title>Маркет · трекер подарков</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="theme.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">✦</span><span>МАРКЕТ<span class="brand-sep">/</span>ТРЕКЕР</span></div>
+      <div class="top-actions"><div class="theme-wrap"><button id="theme-button" class="theme-button" type="button" aria-label="Выбрать цветовую тему" aria-expanded="false" aria-controls="theme-menu"><span class="theme-button-icon" aria-hidden="true">◐</span></button><div id="theme-menu" class="theme-menu" hidden><span class="theme-menu-title">ЦВЕТ ИНТЕРФЕЙСА</span><button type="button" data-theme="green"><i class="theme-chip green"></i>Лайм <span class="theme-selected">✓</span></button><button type="button" data-theme="brown"><i class="theme-chip brown"></i>Тёплый коричневый <span class="theme-selected">✓</span></button><button type="button" data-theme="peach"><i class="theme-chip peach"></i>Персиковый <span class="theme-selected">✓</span></button><button type="button" data-theme="blue"><i class="theme-chip blue"></i>Голубой <span class="theme-selected">✓</span></button></div></div><span class="live" id="live"><span class="live-dot"></span>Загрузка</span></div>
+    </header>
+
+    <section class="intro" aria-labelledby="page-title">
+      <p class="eyebrow">НАБЛЮДЕНИЕ ЗА ПОДАРКАМИ · TELEGRAM</p>
+      <h1 id="page-title">Лоты под<br><em>контролем.</em></h1>
+      <p class="lead">Выбирай коллекции. Бот пришлёт новые объявления, цену и ссылку на лот в личный чат. Профиль продавца покажет, если Telegram его раскрыл.</p>
+    </section>
+
+    <section class="overview" aria-label="Сводка">
+      <div><strong id="watch-count">—</strong><span>КОЛЛЕКЦИЙ<br>В НАБЛЮДЕНИИ</span></div>
+      <div><strong id="seen-count">—</strong><span>ЛОТОВ<br>УЖЕ ЗАМЕЧЕНО</span></div>
+    </section>
+
+    <section class="controls" aria-labelledby="collections-title">
+      <div class="section-title"><div><p class="eyebrow">НАСТРОЙКА ПОИСКА</p><h2 id="collections-title">Коллекции</h2></div><span id="total-count" class="total">—</span></div>
+      <label class="all-row" for="watch-all"><span class="all-symbol" aria-hidden="true">∞</span><span class="all-text"><strong>Следить за всеми</strong><small>Проверять каждую доступную коллекцию</small></span><input id="watch-all" type="checkbox"><span class="switch" aria-hidden="true"></span></label>
+      <div class="search-wrap"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Найти подарок" autocomplete="off" aria-label="Найти подарок"></div>
+      <label class="sort-row">Сортировка <select id="sort"><option value="name">По названию</option><option value="count-desc">Больше лотов</option><option value="count-asc">Меньше лотов</option></select></label>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <div id="gift-list" class="gift-list" aria-live="polite"></div>
+    </section>
+    <section id="filter-panel" class="filter-panel" aria-labelledby="filter-title" hidden>
+      <div class="filter-heading"><div><p class="eyebrow">УВЕДОМЛЕНИЯ О НОВЫХ ЛОТАХ</p><h2 id="filter-title">Фильтры подарка</h2><p id="filter-gift-name"></p></div><button id="filter-close" type="button" aria-label="Закрыть фильтры">×</button></div>
+      <div class="trait-preview"><div class="preview-art" id="preview-art"><div id="preview-pattern" class="preview-pattern"></div><img id="preview-image" alt=""></div><div class="preview-copy"><span>ПРЕДПРОСМОТР</span><strong id="preview-backdrop-name">Любой фон</strong><small id="preview-pattern-name">Любой узор</small></div></div>
+      <div class="price-grid"><label>Цена до · TON<input id="max-ton" type="number" min="0" step="any" inputmode="decimal" placeholder="Любая"></label><label>Цена до · Stars<input id="max-stars" type="number" min="0" step="any" inputmode="decimal" placeholder="Любая"></label></div>
+      <div class="trait-fields"><div><span class="trait-label">Фон</span><button id="backdrop-picker" class="picker-trigger" type="button" disabled><span id="backdrop-value">Любой фон</span><span aria-hidden="true">⌄</span></button></div><div><span class="trait-label">Узор</span><button id="pattern-picker" class="picker-trigger" type="button" disabled><span id="pattern-value">Любой узор</span><span aria-hidden="true">⌄</span></button></div></div>
+      <p class="filter-hint">Если заданы оба порога цены, подойдёт лот с TON или Stars ниже соответствующего порога.</p>
+      <div class="filter-actions"><button id="filter-clear" type="button">Сбросить</button><button id="filter-save" type="button">Сохранить фильтры</button></div>
+    </section>
+    <div id="static-actions" class="static-actions" hidden><span>Настройки готовы? Отправь их боту.</span><button id="static-apply" type="button">Применить в боте</button></div>
+    <div id="picker-overlay" class="picker-overlay" hidden><div class="picker-shade"></div><section class="picker-sheet" role="dialog" aria-modal="true" aria-labelledby="picker-title"><button id="picker-grip" class="picker-grip" type="button" aria-label="Потяни вниз или нажми, чтобы закрыть"><span class="picker-handle"></span></button><header class="picker-head"><div><p class="eyebrow">ВЫБОР АТРИБУТА</p><h2 id="picker-title">Фон</h2></div><button id="picker-close" type="button" aria-label="Закрыть выбор">×</button></header><label class="picker-search"><span aria-hidden="true">⌕</span><input id="picker-query" type="search" placeholder="Найти вариант" autocomplete="off"></label><div id="picker-list" class="picker-list"></div></section></div>
+    <footer>МАРКЕТ / ТРЕКЕР <span>ЛОКАЛЬНЫЙ МОНИТОРИНГ</span></footer>
+  </main>
+</body>
+</html>

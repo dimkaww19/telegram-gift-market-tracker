@@ -1,0 +1,10 @@
+.env
+*.session
+*.session-journal
+__pycache__/
+.tmp_frames/
+tracker.sqlite3
+tracker.sqlite3-*
+tools/
+gift_images/
+pattern_images/

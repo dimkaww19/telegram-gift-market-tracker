@@ -1,0 +1,878 @@
+"""Telegram collectible gift resale alerts with an owner-only bot menu."""
+
+import asyncio
+import base64
+import html
+import json
+import logging
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from telethon import Button, TelegramClient, events, types
+from telethon.errors import FloodWaitError, MessageNotModifiedError, UserIsBlockedError
+from telethon.tl.functions.payments import GetResaleStarGiftsRequest, GetStarGiftsRequest, GetStarGiftUpgradeAttributesRequest, GetUniqueStarGiftRequest
+
+LOG = logging.getLogger("gift_tracker")
+DB_PATH = Path("tracker.sqlite3")
+IMAGE_DIR = Path(__file__).parent / "gift_images"
+PATTERN_DIR = Path(__file__).parent / "pattern_images"
+PAGE_SIZE = 8
+
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def decimal_text(value: Decimal) -> str:
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+@dataclass(frozen=True)
+class Config:
+    api_id: int
+    api_hash: str
+    bot_token: str
+    owner_id: int | None
+    poll_seconds: float
+    scan_batch: int
+    site_url: str | None = None
+
+
+def load_config() -> Config:
+    load_dotenv()
+    required = ("API_ID", "API_HASH", "BOT_TOKEN")
+    missing = [key for key in required if not os.getenv(key)]
+    if missing:
+        raise ValueError("Missing environment variables: " + ", ".join(missing))
+    owner = os.getenv("OWNER_ID", "auto").strip().lower()
+    site_url = os.getenv("MINIAPP_URL", "").strip().rstrip("/") or None
+    if site_url and not site_url.startswith("https://"):
+        raise ValueError("MINIAPP_URL должен начинаться с https://")
+    return Config(
+        int(os.environ["API_ID"]), os.environ["API_HASH"],
+        os.environ["BOT_TOKEN"], None if owner in ("", "auto") else int(owner),
+        max(1.0, float(os.getenv("POLL_SECONDS", "3"))),
+        max(1, int(os.getenv("SCAN_BATCH", "10"))), site_url,
+    )
+
+
+def init_db(db: sqlite3.Connection) -> None:
+    db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS watched (gift_id INTEGER PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS listings (gift_id INTEGER NOT NULL, slug TEXT NOT NULL, price TEXT NOT NULL, PRIMARY KEY (gift_id, slug))")
+    db.execute("CREATE TABLE IF NOT EXISTS seeded (gift_id INTEGER PRIMARY KEY)")
+    db.execute("CREATE TABLE IF NOT EXISTS gift_filters (gift_id INTEGER PRIMARY KEY, max_ton TEXT, max_stars TEXT, backdrop_id INTEGER, pattern_id INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS subscribers (user_id INTEGER PRIMARY KEY, dashboard_id INTEGER, launcher_id INTEGER)")
+    if "launcher_id" not in {row[1] for row in db.execute("PRAGMA table_info(subscribers)")}:
+        db.execute("ALTER TABLE subscribers ADD COLUMN launcher_id INTEGER")
+    db.execute("CREATE TABLE IF NOT EXISTS user_settings (user_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user_id, key))")
+    db.execute("CREATE TABLE IF NOT EXISTS user_watched (user_id INTEGER NOT NULL, gift_id INTEGER NOT NULL, PRIMARY KEY (user_id, gift_id))")
+    db.execute("CREATE TABLE IF NOT EXISTS user_gift_filters (user_id INTEGER NOT NULL, gift_id INTEGER NOT NULL, max_ton TEXT, max_stars TEXT, backdrop_id INTEGER, pattern_id INTEGER, PRIMARY KEY (user_id, gift_id))")
+    db.execute("CREATE TABLE IF NOT EXISTS pending_alerts (user_id INTEGER NOT NULL, gift_id INTEGER NOT NULL, slug TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (user_id, gift_id, slug))")
+    db.commit()
+
+
+def setting(db: sqlite3.Connection, key: str, default: str = "", user_id: int | None = None) -> str:
+    if user_id is None:
+        row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    else:
+        row = db.execute("SELECT value FROM user_settings WHERE user_id = ? AND key = ?", (user_id, key)).fetchone()
+    return row[0] if row else default
+
+
+def save_setting(db: sqlite3.Connection, key: str, value: str, user_id: int | None = None) -> None:
+    if user_id is None:
+        db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+    else:
+        db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, ?, ?)", (user_id, key, value))
+    db.commit()
+
+
+def watched_ids(db: sqlite3.Connection, user_id: int | None = None) -> set[int]:
+    if user_id is None:
+        return {row[0] for row in db.execute("SELECT gift_id FROM watched")}
+    return {row[0] for row in db.execute("SELECT gift_id FROM user_watched WHERE user_id = ?", (user_id,))}
+
+
+def filter_for(db: sqlite3.Connection, gift_id: int, user_id: int | None = None) -> dict:
+    if user_id is None:
+        row = db.execute("SELECT max_ton, max_stars, backdrop_id, pattern_id FROM gift_filters WHERE gift_id = ?", (gift_id,)).fetchone()
+    else:
+        row = db.execute("SELECT max_ton, max_stars, backdrop_id, pattern_id FROM user_gift_filters WHERE user_id = ? AND gift_id = ?", (user_id, gift_id)).fetchone()
+    if not row:
+        return {"max_ton": "", "max_stars": "", "backdrop_id": "", "pattern_id": ""}
+    return dict(zip(("max_ton", "max_stars", "backdrop_id", "pattern_id"),
+                    ("" if value is None else str(value) for value in row)))
+
+
+def save_filter(db: sqlite3.Connection, user_id: int, gift_id: int, criteria: dict) -> None:
+    values = normalize_filter(criteria)
+    db.execute("INSERT OR REPLACE INTO user_gift_filters VALUES (?, ?, ?, ?, ?, ?)",
+               (user_id, gift_id, values["max_ton"], values["max_stars"], values["backdrop_id"], values["pattern_id"]))
+    db.commit()
+
+
+def register_subscriber(db: sqlite3.Connection, user_id: int) -> None:
+    db.execute("INSERT OR IGNORE INTO subscribers (user_id) VALUES (?)", (user_id,))
+    db.commit()
+
+
+def migrate_owner_settings(db: sqlite3.Connection, owner_id: int) -> None:
+    if setting(db, "owner_settings_migrated") == "1":
+        return
+    register_subscriber(db, owner_id)
+    db.execute("INSERT OR IGNORE INTO user_settings SELECT ?, key, value FROM settings WHERE key != 'owner_settings_migrated'", (owner_id,))
+    db.execute("INSERT OR IGNORE INTO user_watched SELECT ?, gift_id FROM watched", (owner_id,))
+    db.execute("INSERT OR IGNORE INTO user_gift_filters SELECT ?, gift_id, max_ton, max_stars, backdrop_id, pattern_id FROM gift_filters", (owner_id,))
+    db.execute("INSERT OR REPLACE INTO settings VALUES ('owner_settings_migrated', '1')")
+    db.commit()
+
+
+def normalize_filter(data: dict) -> dict:
+    result = {}
+    for key in ("max_ton", "max_stars"):
+        value = str(data.get(key) or "").strip().replace(",", ".")
+        if value:
+            try:
+                number = Decimal(value)
+            except InvalidOperation:
+                raise ValueError(f"Неверная цена: {key}") from None
+            if not number.is_finite() or number < 0:
+                raise ValueError(f"Неверная цена: {key}")
+            result[key] = decimal_text(number)
+        else:
+            result[key] = None
+    for key in ("backdrop_id", "pattern_id"):
+        value = data.get(key)
+        if value in (None, ""):
+            result[key] = None
+        else:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"Неверный атрибут: {key}") from None
+            if number <= 0:
+                raise ValueError(f"Неверный атрибут: {key}")
+            result[key] = number
+    return result
+
+
+def matches_filter(gift, criteria: dict) -> bool:
+    limits = {"max_ton": [], "max_stars": []}
+    for amount in getattr(gift, "resell_amount", None) or []:
+        if isinstance(amount, types.StarsTonAmount):
+            limits["max_ton"].append(Decimal(amount.amount) / Decimal(1_000_000_000))
+        elif isinstance(amount, types.StarsAmount):
+            limits["max_stars"].append(Decimal(amount.amount) + Decimal(amount.nanos) / Decimal(1_000_000_000))
+    requested = [key for key in limits if criteria.get(key)]
+    if requested and not any(any(price <= Decimal(criteria[key]) for price in limits[key]) for key in requested):
+        return False
+    attrs = getattr(gift, "attributes", None) or []
+    if criteria.get("backdrop_id") and not any(isinstance(attr, types.StarGiftAttributeBackdrop) and
+                                               attr.backdrop_id == int(criteria["backdrop_id"]) for attr in attrs):
+        return False
+    if criteria.get("pattern_id") and not any(isinstance(attr, types.StarGiftAttributePattern) and
+                                              attr.document.id == int(criteria["pattern_id"]) for attr in attrs):
+        return False
+    return True
+
+
+def image_path(gift_id: int) -> Path | None:
+    for extension in ("webp", "png", "jpg", "gif"):
+        path = IMAGE_DIR / f"{gift_id}.{extension}"
+        if path.is_file():
+            return path
+    return None
+
+
+def pattern_path(pattern_id: int) -> Path | None:
+    for extension in ("webp", "png", "jpg", "gif"):
+        path = PATTERN_DIR / f"{pattern_id}.{extension}"
+        if path.is_file():
+            return path
+    return None
+
+
+def image_extension(data: bytes) -> str | None:
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    return None
+
+
+async def cache_gift_images(client: TelegramClient, gifts: list) -> None:
+    IMAGE_DIR.mkdir(exist_ok=True)
+    semaphore = asyncio.Semaphore(4)
+
+    async def cache_one(gift):
+        if image_path(gift.id):
+            return
+        sticker = getattr(gift, "sticker", None)
+        if not sticker:
+            return
+        async with semaphore:
+            thumbs = [thumb for thumb in getattr(sticker, "thumbs", None) or []
+                      if isinstance(thumb, (types.PhotoSize, types.PhotoCachedSize))]
+            thumbs.sort(key=lambda thumb: getattr(thumb, "size", 0), reverse=True)
+            try:
+                for thumb in [*thumbs, None]:
+                    if thumb is None and getattr(sticker, "mime_type", "") not in ("image/webp", "image/png", "image/jpeg", "image/gif"):
+                        break
+                    data = await client.download_media(sticker, file=bytes, thumb=thumb)
+                    if data and (extension := image_extension(data)):
+                        (IMAGE_DIR / f"{gift.id}.{extension}").write_bytes(data)
+                        return
+            except Exception:
+                LOG.warning("Could not cache gift image %s", gift.id, exc_info=True)
+
+    await asyncio.gather(*(cache_one(gift) for gift in gifts))
+
+
+async def cache_pattern_image(client: TelegramClient, pattern_id: int, document) -> Path | None:
+    if existing := pattern_path(pattern_id):
+        return existing
+    PATTERN_DIR.mkdir(exist_ok=True)
+    thumbs = [thumb for thumb in getattr(document, "thumbs", None) or []
+              if isinstance(thumb, (types.PhotoSize, types.PhotoCachedSize))]
+    thumbs.sort(key=lambda thumb: getattr(thumb, "size", 0), reverse=True)
+    for thumb in [*thumbs, None]:
+        if thumb is None and getattr(document, "mime_type", "") not in ("image/webp", "image/png", "image/jpeg", "image/gif"):
+            break
+        data = await client.download_media(document, file=bytes, thumb=thumb)
+        if data and (extension := image_extension(data)):
+            path = PATTERN_DIR / f"{pattern_id}.{extension}"
+            path.write_bytes(data)
+            return path
+    return None
+
+
+def format_prices(amounts: list) -> str:
+    prices = []
+    for amount in amounts or []:
+        if isinstance(amount, types.StarsTonAmount):
+            value = Decimal(amount.amount) / Decimal(1_000_000_000)
+            prices.append(f"{decimal_text(value)} TON")
+        elif isinstance(amount, types.StarsAmount):
+            value = Decimal(amount.amount) + Decimal(amount.nanos) / Decimal(1_000_000_000)
+            prices.append(f"{decimal_text(value)} Stars")
+    return " / ".join(prices) or "не указана"
+
+
+def public_username(entity) -> str | None:
+    username = getattr(entity, "username", None)
+    if username:
+        return username
+    for item in getattr(entity, "usernames", None) or []:
+        if getattr(item, "active", False) and getattr(item, "username", None):
+            return item.username
+    return None
+
+
+def seller_label(gift, users: list, chats: list) -> str:
+    owner = gift.owner_id
+    if isinstance(owner, types.PeerUser):
+        user = next((u for u in users if u.id == owner.user_id), None)
+        username = public_username(user)
+        if username:
+            username = html.escape(username)
+            return f'<a href="https://t.me/{username}">@{username}</a>'
+        name = html.escape(" ".join(filter(None, (getattr(user, "first_name", ""), getattr(user, "last_name", "")))) or str(owner.user_id))
+        return f'<a href="tg://user?id={owner.user_id}">{name}</a>'
+    if isinstance(owner, types.PeerChannel):
+        chat = next((c for c in chats if c.id == owner.channel_id), None)
+        username = public_username(chat)
+        if username:
+            username = html.escape(username)
+            return f'<a href="https://t.me/{username}">@{username}</a>'
+        if chat and getattr(chat, "title", None):
+            return html.escape(chat.title)
+    if gift.owner_name:
+        return html.escape(gift.owner_name)
+    if gift.owner_address:
+        return html.escape(gift.owner_address)
+    return "скрыт"
+
+
+def alert_text(gift, users: list, chats: list) -> str:
+    title = html.escape(gift.title)
+    slug = html.escape(gift.slug, quote=True)
+    return (f"🎁 <b>Новый лот: {title} #{gift.num}</b>\n"
+            f"Цена: {html.escape(format_prices(gift.resell_amount))}\n"
+            f"Продавец: {seller_label(gift, users, chats)}\n"
+            f'<a href="https://t.me/nft/{slug}">Открыть объявление</a>')
+
+
+def owner_entity(gift, users: list, chats: list):
+    owner = gift.owner_id
+    if isinstance(owner, types.PeerUser):
+        return next((u for u in users if u.id == owner.user_id), None)
+    if isinstance(owner, types.PeerChannel):
+        return next((c for c in chats if c.id == owner.channel_id), None)
+    return None
+
+
+async def seller_details(client: TelegramClient, gift, users: list, chats: list) -> tuple[object, list, list]:
+    """Try gift details and peer lookup when the resale page lacks a public username."""
+    if public_username(owner_entity(gift, users, chats)):
+        return gift, users, chats
+    try:
+        details = await client(GetUniqueStarGiftRequest(slug=gift.slug))
+        gift = details.gift
+        users = [*details.users, *users]
+        chats = [*details.chats, *chats]
+    except Exception:
+        LOG.exception("Could not load seller details for %s", gift.slug)
+    if public_username(owner_entity(gift, users, chats)):
+        return gift, users, chats
+    if isinstance(gift.owner_id, (types.PeerUser, types.PeerChannel)):
+        try:
+            entity = await client.get_entity(gift.owner_id)
+            if isinstance(gift.owner_id, types.PeerUser):
+                users.insert(0, entity)
+            else:
+                chats.insert(0, entity)
+        except Exception:
+            LOG.debug("Could not resolve owner peer for %s", gift.slug, exc_info=True)
+    return gift, users, chats
+
+
+def record_listings(db: sqlite3.Connection, gift_id: int, gifts: list) -> list:
+    """Seed each collection silently; return new or repriced listings thereafter."""
+    seeded = db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (gift_id,)).fetchone()
+    changed = []
+    with db:
+        for gift in gifts:
+            price = format_prices(gift.resell_amount)
+            old = db.execute("SELECT price FROM listings WHERE gift_id = ? AND slug = ?", (gift_id, gift.slug)).fetchone()
+            if seeded and (old is None or old[0] != price):
+                changed.append(gift)
+            db.execute("INSERT OR REPLACE INTO listings VALUES (?, ?, ?)", (gift_id, gift.slug, price))
+        db.execute("INSERT OR IGNORE INTO seeded VALUES (?)", (gift_id,))
+    return changed
+
+
+async def catalog(client: TelegramClient) -> list:
+    response = await client(GetStarGiftsRequest(hash=0))
+    return sorted((g for g in response.gifts if getattr(g, "availability_resale", None)),
+                  key=lambda g: (getattr(g, "title", "") or "", g.id))
+
+
+async def attribute_options(client: TelegramClient, gift_id: int, pattern_documents: dict | None = None) -> dict:
+    response = await client(GetStarGiftUpgradeAttributesRequest(gift_id=gift_id))
+    if pattern_documents is not None:
+        pattern_documents.update({attr.document.id: attr.document for attr in response.attributes
+                                  if isinstance(attr, types.StarGiftAttributePattern)})
+    return {
+        "backdrops": [{"id": str(attr.backdrop_id), "name": attr.name,
+                       "center": f"#{attr.center_color:06x}", "edge": f"#{attr.edge_color:06x}"}
+                      for attr in response.attributes if isinstance(attr, types.StarGiftAttributeBackdrop)],
+        "patterns": [{"id": str(attr.document.id), "name": attr.name,
+                      "image": f"/patterns/{attr.document.id}"}
+                     for attr in response.attributes if isinstance(attr, types.StarGiftAttributePattern)],
+    }
+
+
+def gift_name(gift) -> str:
+    return getattr(gift, "title", None) or f"Подарок {gift.id}"
+
+
+def menu(db: sqlite3.Connection, gifts: list, page: int = 0, user_id: int | None = None,
+         site_url: str | None = None):
+    selected = watched_ids(db, user_id)
+    all_on = setting(db, "all", user_id=user_id) == "1"
+    pages = max(1, (len(gifts) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    buttons = [[Button.inline(("✅ " if all_on else "⬜ ") + "Все подарки", b"all")]]
+    for gift in gifts[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
+        label = ("✅ " if gift.id in selected and not all_on else "⬜ ") + gift_name(gift)
+        buttons.append([Button.inline(label[:45], f"gift:{gift.id}:{page}".encode()),
+                        Button.inline("⚙", f"filter:{gift.id}:{page}".encode())])
+    buttons.append([Button.inline("◀", f"page:{page-1}".encode()),
+                    Button.inline(f"{page+1}/{pages}", b"noop"),
+                    Button.inline("▶", f"page:{page+1}".encode())])
+    if site_url:
+        buttons.append([Button.inline("🌐 Открыть мини‑апп", b"app")])
+    buttons.append([Button.inline("✖ Закрыть меню", b"close")])
+    mode = "все подарки" if all_on else f"выбрано: {len(selected)}"
+    return f"🎁 Отслеживание лотов · {mode}\nВыбери подарки или включи «Все подарки». ⚙ — цена, фон и узор. Новые лоты придут сюда.", buttons
+
+
+def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url: str) -> str:
+    state = {"all": setting(db, "all", user_id=user_id) == "1",
+             "selected": sorted(watched_ids(db, user_id)),
+             "filters": {str(g.id): filter_for(db, g.id, user_id) for g in gifts
+                         if any(filter_for(db, g.id, user_id).values())}}
+    encoded = base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode().rstrip("=")
+    return f"{site_url}/?state={encoded}"
+
+
+def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw: str) -> None:
+    if not isinstance(raw, str):
+        raise ValueError("Неверные настройки")
+    if len(raw.encode("utf-8")) > 4096:
+        raise ValueError("Слишком много настроек")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("Неверные настройки")
+    if payload.get("v") != 1 or type(payload.get("all")) is not bool:
+        raise ValueError("Неверные настройки")
+    allowed = {g.id for g in gifts}
+    selected = payload.get("selected")
+    filters = payload.get("filters")
+    if not isinstance(selected, list) or not isinstance(filters, dict) or len(selected) > len(allowed) or len(filters) > len(allowed):
+        raise ValueError("Неверные настройки")
+    selected_ids = {int(gift_id) for gift_id in selected}
+    if not selected_ids <= allowed:
+        raise ValueError("Неизвестный подарок")
+    normalized = {}
+    for gift_id, values in filters.items():
+        gift_id = int(gift_id)
+        if gift_id not in allowed or not isinstance(values, dict):
+            raise ValueError("Неверный фильтр")
+        normalized[gift_id] = normalize_filter(values)
+    with db:
+        db.execute("DELETE FROM user_watched WHERE user_id = ?", (user_id,))
+        db.executemany("INSERT INTO user_watched VALUES (?, ?)", ((user_id, gift_id) for gift_id in selected_ids))
+        db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'all', ?)", (user_id, "1" if payload["all"] else "0"))
+        db.execute("DELETE FROM user_gift_filters WHERE user_id = ?", (user_id,))
+        db.executemany("INSERT INTO user_gift_filters VALUES (?, ?, ?, ?, ?, ?)",
+                       ((user_id, gift_id, values["max_ton"], values["max_stars"], values["backdrop_id"], values["pattern_id"])
+                        for gift_id, values in normalized.items()))
+
+
+def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set[int]) -> list[int]:
+    return [row[0] for row in db.execute("SELECT user_id FROM subscribers")
+            if (row[0] in all_on_users or gift_id in watched_ids(db, row[0]))
+            and matches_filter(gift, filter_for(db, gift_id, row[0]))]
+
+
+def filter_menu(db: sqlite3.Connection, gift, user_id: int, page: int):
+    criteria = filter_for(db, gift.id, user_id)
+    text = (f"⚙ Фильтры · {gift_name(gift)}\n"
+            f"Цена до: {criteria['max_ton'] or 'любая'} TON / {criteria['max_stars'] or 'любая'} Stars\n"
+            f"Фон: {criteria['backdrop_id'] or 'любой'} · Узор: {criteria['pattern_id'] or 'любой'}\n"
+            "Выбирай кнопками. Подходящие новые лоты бот пришлёт в этот чат.")
+    buttons = [
+        [Button.inline("💎 Цена TON", f"price:{gift.id}:t:{page}:".encode()),
+         Button.inline("⭐ Цена Stars", f"price:{gift.id}:s:{page}:".encode())],
+        [Button.inline("🎨 Фон", f"traits:{gift.id}:b:{page}:0".encode()),
+         Button.inline("✦ Узор", f"traits:{gift.id}:p:{page}:0".encode())],
+        [Button.inline("Сбросить фильтры", f"clear:{gift.id}:{page}".encode())],
+        [Button.inline("← К подаркам", f"page:{page}".encode())],
+    ]
+    return text, buttons
+
+
+def price_menu(gift, field: str, page: int, draft: str):
+    currency = "TON" if field == "t" else "Stars"
+    text = f"💰 {gift_name(gift)} · цена до {currency}\n{draft or '—'}\nНабери сумму кнопками и нажми «Сохранить»."
+    def key(label: str, value: str):
+        return Button.inline(label, f"pk:{gift.id}:{field}:{page}:{draft}:{value}".encode())
+    buttons = [[key(str(n), str(n)) for n in row] for row in ((1, 2, 3), (4, 5, 6), (7, 8, 9))]
+    buttons.append([key(".", "d"), key("0", "0"), key("⌫", "b")])
+    buttons.append([key("Сохранить", "s"), key("Без порога", "c")])
+    buttons.append([Button.inline("← К фильтрам", f"filter:{gift.id}:{page}".encode())])
+    return text, buttons
+
+
+def trait_menu(gift, field: str, page: int, option_page: int, options: dict, selected_id: str):
+    items = options["backdrops" if field == "b" else "patterns"]
+    pages = max(1, (len(items) + 5) // 6)
+    option_page = max(0, min(option_page, pages - 1))
+    title = "фон" if field == "b" else "узор"
+    text = f"{gift_name(gift)} · выбери {title}\nТекущий ID: {selected_id or 'любой'}"
+    buttons = [[Button.inline("✅ Любой" if not selected_id else "Любой", f"choose:{gift.id}:{field}:{page}:0".encode())]]
+    for item in items[option_page * 6:(option_page + 1) * 6]:
+        marker = "✅ " if selected_id == str(item["id"]) else ""
+        buttons.append([Button.inline((marker + item["name"])[:55], f"choose:{gift.id}:{field}:{page}:{item['id']}".encode())])
+    buttons.append([Button.inline("◀", f"traits:{gift.id}:{field}:{page}:{option_page-1}".encode()),
+                    Button.inline(f"{option_page+1}/{pages}", b"noop"),
+                    Button.inline("▶", f"traits:{gift.id}:{field}:{page}:{option_page+1}".encode())])
+    buttons.append([Button.inline("← К фильтрам", f"filter:{gift.id}:{page}".encode())])
+    return text, buttons
+
+
+async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connection,
+               gifts: list, config: Config) -> None:
+    cursor = 0
+    last_catalog_refresh = time.monotonic()
+    while True:
+        if time.monotonic() - last_catalog_refresh > 1800:
+            try:
+                gifts[:] = await catalog(client)
+                await cache_gift_images(client, gifts)
+                last_catalog_refresh = time.monotonic()
+                LOG.info("Refreshed %d resale gift collections", len(gifts))
+            except Exception:
+                LOG.exception("Could not refresh gift catalog")
+        all_on_users = {row[0] for row in db.execute(
+            "SELECT s.user_id FROM subscribers s JOIN user_settings u ON u.user_id = s.user_id WHERE u.key = 'all' AND u.value = '1'")}
+        selected = {row[0] for row in db.execute(
+            "SELECT DISTINCT w.gift_id FROM user_watched w JOIN subscribers s ON s.user_id = w.user_id")}
+        targets = [g for g in gifts if all_on_users or g.id in selected]
+        await deliver_pending(bot, db)
+        if not targets:
+            await asyncio.sleep(config.poll_seconds)
+            continue
+        batch = [targets[(cursor + index) % len(targets)] for index in range(min(config.scan_batch, len(targets)))]
+        cursor = (cursor + len(batch)) % len(targets)
+        for base in batch:
+            try:
+                offset = ""
+                for page in range(5):
+                    result = await client(GetResaleStarGiftsRequest(gift_id=base.id, offset=offset, limit=100))
+                    known = any(db.execute("SELECT 1 FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug)).fetchone() for gift in result.gifts)
+                    was_seeded = bool(db.execute("SELECT 1 FROM seeded WHERE gift_id = ?", (base.id,)).fetchone())
+                    for gift in record_listings(db, base.id, result.gifts):
+                        recipients = recipients_for(db, base.id, gift, all_on_users)
+                        if not recipients:
+                            continue
+                        try:
+                            detailed_gift, users, chats = await seller_details(client, gift, result.users, result.chats)
+                            message = alert_text(detailed_gift, users, chats)
+                            db.executemany("INSERT OR REPLACE INTO pending_alerts VALUES (?, ?, ?, ?)",
+                                           ((user_id, base.id, gift.slug, message) for user_id in recipients))
+                            db.commit()
+                        except Exception:
+                            LOG.exception("Failed to prepare alert for %s; it will be retried on next scan", gift.slug)
+                            db.execute("DELETE FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug))
+                            db.commit()
+                    offset = result.next_offset or ""
+                    if not was_seeded or known or not offset:
+                        break
+                else:
+                    LOG.warning("Hit five-page scan limit for gift %s", base.id)
+            except FloodWaitError as exc:
+                LOG.warning("Telegram rate limit: sleeping %s seconds", exc.seconds)
+                await asyncio.sleep(exc.seconds + 1)
+            except Exception:
+                LOG.exception("Scan failed for gift %s", base.id)
+            await asyncio.sleep(config.poll_seconds)
+
+
+async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> None:
+    rows = db.execute("SELECT user_id, gift_id, slug, text FROM pending_alerts ORDER BY rowid LIMIT 50").fetchall()
+    for user_id, gift_id, slug, message in rows:
+        try:
+            await bot.send_message(user_id, message, parse_mode="html", link_preview=False)
+        except UserIsBlockedError:
+            LOG.info("User %s blocked the bot; subscription paused", user_id)
+            db.execute("DELETE FROM subscribers WHERE user_id = ?", (user_id,))
+            db.execute("DELETE FROM pending_alerts WHERE user_id = ?", (user_id,))
+            db.commit()
+        except FloodWaitError as exc:
+            LOG.warning("Telegram alert rate limit: sleeping %s seconds", exc.seconds)
+            await asyncio.sleep(exc.seconds + 1)
+            return
+        except Exception:
+            LOG.exception("Could not send alert to %s for %s; will retry", user_id, slug)
+            return
+        else:
+            db.execute("DELETE FROM pending_alerts WHERE user_id = ? AND gift_id = ? AND slug = ?", (user_id, gift_id, slug))
+            db.commit()
+
+
+async def main() -> None:
+    from miniapp import set_menu_button, start_server, start_tunnel, wait_for_tunnel
+
+    config = load_config()
+    db = sqlite3.connect(DB_PATH)
+    init_db(db)
+    user = TelegramClient("market_user", config.api_id, config.api_hash)
+    bot = TelegramClient("alert_bot", config.api_id, config.api_hash)
+    await user.start()
+    if config.owner_id is None:
+        account = await user.get_me()
+        if account is None:
+            raise RuntimeError("Не удалось определить ID аккаунта Telegram")
+        config = replace(config, owner_id=account.id)
+        LOG.info("Bot owner ID detected from signed-in Telegram account: %s", config.owner_id)
+    migrate_owner_settings(db, config.owner_id)
+    save_setting(db, "owner_id", str(config.owner_id))
+    await bot.start(bot_token=config.bot_token)
+    gifts = await catalog(user)
+    LOG.info("Loaded %d resale gift collections", len(gifts))
+    await cache_gift_images(user, gifts)
+    loop = asyncio.get_running_loop()
+    options_cache = {}
+    pattern_documents = {}
+
+    async def get_options(gift_id: int) -> dict:
+        if gift_id not in options_cache:
+            options_cache[gift_id] = await attribute_options(user, gift_id, pattern_documents)
+        return options_cache[gift_id]
+
+    def load_options(gift_id: int) -> dict:
+        future = asyncio.run_coroutine_threadsafe(get_options(gift_id), loop)
+        return future.result(timeout=30)
+
+    def load_pattern(pattern_id: int) -> Path | None:
+        document = pattern_documents.get(pattern_id)
+        if document is None:
+            return None
+        future = asyncio.run_coroutine_threadsafe(cache_pattern_image(user, pattern_id, document), loop)
+        return future.result(timeout=30)
+
+    server = start_server(config.bot_token, config.owner_id, gifts, load_options=load_options, load_pattern=load_pattern)
+    tunnel = None
+    miniapp_url = None
+    if config.site_url:
+        miniapp_url = config.site_url
+        try:
+            await asyncio.to_thread(set_menu_button, config.bot_token, None, None)
+        except Exception:
+            LOG.exception("Could not reset Telegram menu button; chat controls still work")
+        LOG.info("Static Mini App configured: %s", miniapp_url)
+    else:
+        try:
+            tunnel, miniapp_url = await asyncio.to_thread(start_tunnel)
+            reachable = await asyncio.to_thread(wait_for_tunnel, tunnel, miniapp_url)
+            await asyncio.to_thread(set_menu_button, config.bot_token, None, miniapp_url)
+            LOG.info("Mini App menu configured (HTTPS verified: %s): %s", reachable, miniapp_url)
+        except Exception:
+            LOG.exception("Mini App setup failed; chat menu remains available")
+            if tunnel:
+                tunnel.terminate()
+                await asyncio.to_thread(tunnel.wait, 5)
+                tunnel = None
+            miniapp_url = None
+
+    @bot.on(events.NewMessage(pattern=r"^/(start|menu)(?:@\w+)?$"))
+    async def start(event):
+        if not event.is_private:
+            return
+        user_id = event.sender_id
+        register_subscriber(db, user_id)
+        previous = db.execute("SELECT dashboard_id FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()[0]
+        if previous:
+            try:
+                await bot.delete_messages(user_id, [previous])
+            except Exception:
+                LOG.warning("Could not remove previous dashboard for %s", user_id)
+        previous_launcher = db.execute("SELECT launcher_id FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()[0]
+        if previous_launcher:
+            try:
+                await bot.delete_messages(user_id, [previous_launcher])
+            except Exception:
+                LOG.warning("Could not remove previous app launcher for %s", user_id)
+        text, buttons = menu(db, gifts, user_id=user_id, site_url=config.site_url)
+        dashboard = await event.respond(text, buttons=buttons)
+        db.execute("UPDATE subscribers SET dashboard_id = ?, launcher_id = NULL WHERE user_id = ?", (dashboard.id, user_id))
+        db.commit()
+        try:
+            await event.delete()
+        except Exception:
+            LOG.debug("Could not remove /start command from %s", user_id)
+
+    @bot.on(events.CallbackQuery)
+    async def callback(event):
+        user_id = event.sender_id
+        if not event.is_private or not db.execute("SELECT 1 FROM subscribers WHERE user_id = ?", (user_id,)).fetchone():
+            await event.answer("Сначала отправь /start", alert=True)
+            return
+        data = event.data.decode("ascii", errors="ignore")
+        if data == "close":
+            await event.answer()
+            await event.delete()
+            db.execute("UPDATE subscribers SET dashboard_id = NULL WHERE user_id = ?", (user_id,))
+            db.commit()
+            return
+        if data == "app":
+            if not config.site_url:
+                await event.answer("Мини‑апп пока недоступен", alert=True)
+                return
+            old_launcher = db.execute("SELECT launcher_id FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()[0]
+            if old_launcher:
+                try:
+                    await bot.delete_messages(user_id, [old_launcher])
+                except Exception:
+                    LOG.warning("Could not remove old app launcher for %s", user_id)
+            url = webapp_start_url(db, gifts, user_id, config.site_url)
+            keyboard = types.ReplyKeyboardMarkup(
+                rows=[types.KeyboardButtonRow(buttons=[types.KeyboardButtonSimpleWebView("🌐 Открыть мини‑апп", url)])],
+                resize=True, single_use=True)
+            launcher = await bot.send_message(user_id, "Открой мини‑апп кнопкой ниже. После выбора нажми «Применить».", buttons=keyboard)
+            db.execute("UPDATE subscribers SET launcher_id = ? WHERE user_id = ?", (launcher.id, user_id))
+            db.commit()
+            await event.answer()
+            return
+        page = 0
+        gift = None
+        view = None
+        if data == "all":
+            save_setting(db, "all", "0" if setting(db, "all", user_id=user_id) == "1" else "1", user_id=user_id)
+        elif data.startswith("gift:"):
+            try:
+                _, gift_id, page_text = data.split(":")
+                gift_id, page = int(gift_id), int(page_text)
+            except ValueError:
+                await event.answer("Неверная кнопка")
+                return
+            if gift_id not in {g.id for g in gifts}:
+                await event.answer("Подарок не найден")
+                return
+            if gift_id in watched_ids(db, user_id):
+                db.execute("DELETE FROM user_watched WHERE user_id = ? AND gift_id = ?", (user_id, gift_id))
+            else:
+                db.execute("INSERT OR IGNORE INTO user_watched VALUES (?, ?)", (user_id, gift_id))
+            db.commit()
+            save_setting(db, "all", "0", user_id=user_id)
+        elif data.startswith("page:"):
+            try:
+                page = int(data.split(":", 1)[1])
+            except ValueError:
+                await event.answer("Неверная страница")
+                return
+        elif data.startswith(("filter:", "clear:", "price:", "pk:", "traits:", "choose:")):
+            try:
+                parts = data.split(":")
+                gift_id = int(parts[1])
+                gift = next(g for g in gifts if g.id == gift_id)
+                if parts[0] in ("filter", "clear"):
+                    page = int(parts[2])
+                    if parts[0] == "clear":
+                        save_filter(db, user_id, gift_id, {})
+                    view = filter_menu(db, gift, user_id, page)
+                elif parts[0] == "price":
+                    field, page = parts[2], int(parts[3])
+                    if field not in ("t", "s"):
+                        raise ValueError
+                    view = price_menu(gift, field, page, "")
+                elif parts[0] == "pk":
+                    field, page, draft, key = parts[2], int(parts[3]), parts[4], parts[5]
+                    if field not in ("t", "s") or len(draft) > 12 or any(c not in "0123456789." for c in draft):
+                        raise ValueError
+                    if key in "0123456789" and len(key) == 1:
+                        draft = (draft + key)[:12]
+                    elif key == "d" and "." not in draft:
+                        draft = (draft or "0") + "."
+                    elif key == "b":
+                        draft = draft[:-1]
+                    elif key in ("s", "c"):
+                        if key == "s" and (not draft or draft.endswith(".")):
+                            await event.answer("Набери сумму", alert=True)
+                            return
+                        criteria = filter_for(db, gift_id, user_id)
+                        criteria["max_ton" if field == "t" else "max_stars"] = draft if key == "s" else ""
+                        save_filter(db, user_id, gift_id, criteria)
+                        if setting(db, "all", user_id=user_id) != "1":
+                            db.execute("INSERT OR IGNORE INTO user_watched VALUES (?, ?)", (user_id, gift_id))
+                            db.commit()
+                        view = filter_menu(db, gift, user_id, page)
+                    else:
+                        raise ValueError
+                    if view is None:
+                        view = price_menu(gift, field, page, draft)
+                elif parts[0] == "traits":
+                    field, page, option_page = parts[2], int(parts[3]), int(parts[4])
+                    if field not in ("b", "p"):
+                        raise ValueError
+                    options = await get_options(gift_id)
+                    criteria = filter_for(db, gift_id, user_id)
+                    view = trait_menu(gift, field, page, option_page, options,
+                                      criteria["backdrop_id" if field == "b" else "pattern_id"])
+                elif parts[0] == "choose":
+                    field, page, chosen = parts[2], int(parts[3]), parts[4]
+                    if field not in ("b", "p"):
+                        raise ValueError
+                    options = await get_options(gift_id)
+                    items = options["backdrops" if field == "b" else "patterns"]
+                    if chosen != "0" and chosen not in {str(item["id"]) for item in items}:
+                        raise ValueError
+                    criteria = filter_for(db, gift_id, user_id)
+                    criteria["backdrop_id" if field == "b" else "pattern_id"] = "" if chosen == "0" else chosen
+                    save_filter(db, user_id, gift_id, criteria)
+                    if setting(db, "all", user_id=user_id) != "1":
+                        db.execute("INSERT OR IGNORE INTO user_watched VALUES (?, ?)", (user_id, gift_id))
+                        db.commit()
+                    view = filter_menu(db, gift, user_id, page)
+            except (ValueError, StopIteration, IndexError, KeyError):
+                await event.answer("Неверная кнопка", alert=True)
+                return
+            except Exception:
+                LOG.exception("Could not update chat controls for %s", user_id)
+                await event.answer("Не удалось загрузить варианты. Попробуй ещё раз.", alert=True)
+                return
+        elif data != "noop":
+            await event.answer("Неизвестная кнопка")
+            return
+        await event.answer()
+        if data == "noop":
+            return
+        text, buttons = view if view is not None else menu(db, gifts, page, user_id, config.site_url)
+        try:
+            await event.edit(text, buttons=buttons)
+        except MessageNotModifiedError:
+            pass
+
+    @bot.on(events.Raw)
+    async def webapp_data(update):
+        if not isinstance(update, types.UpdateNewMessage) or not isinstance(update.message, types.MessageService):
+            return
+        message = update.message
+        if message.out or not isinstance(message.from_id, types.PeerUser) or not isinstance(message.action, types.MessageActionWebViewDataSentMe):
+            return
+        user_id = message.from_id.user_id
+        if not db.execute("SELECT 1 FROM subscribers WHERE user_id = ?", (user_id,)).fetchone():
+            return
+        try:
+            apply_webapp_settings(db, gifts, user_id, message.action.data)
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            LOG.warning("Invalid Mini App settings from %s", user_id)
+            return
+        row = db.execute("SELECT dashboard_id, launcher_id FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()
+        for message_id in (message.id, row[1]):
+            if message_id:
+                try:
+                    await bot.delete_messages(user_id, [message_id])
+                except Exception:
+                    LOG.debug("Could not remove setup message %s", message_id)
+        db.execute("UPDATE subscribers SET launcher_id = NULL WHERE user_id = ?", (user_id,))
+        db.commit()
+        if row[0]:
+            text, buttons = menu(db, gifts, user_id=user_id, site_url=config.site_url)
+            try:
+                await bot.edit_message(user_id, row[0], text, buttons=buttons)
+            except MessageNotModifiedError:
+                pass
+            except Exception:
+                LOG.exception("Could not update dashboard after Mini App save for %s", user_id)
+
+    try:
+        await poll(user, bot, db, gifts, config)
+    finally:
+        if miniapp_url:
+            try:
+                await asyncio.to_thread(set_menu_button, config.bot_token, None, None)
+            except Exception:
+                LOG.exception("Could not reset Mini App menu button")
+        if tunnel:
+            tunnel.terminate()
+            await asyncio.to_thread(tunnel.wait, 5)
+        server.shutdown()
+        server.server_close()
+        await user.disconnect()
+        await bot.disconnect()
+        db.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    asyncio.run(main())

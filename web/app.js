@@ -1,0 +1,524 @@
+const webapp = window.Telegram?.WebApp;
+const initData = webapp?.initData || "";
+const isLocalPreview = location.protocol === "file:";
+const isStaticSite = Boolean(window.MARKET_STATIC);
+let staticCatalog = null;
+let staticState = null;
+const previewState = {
+  all: false,
+  selected: ["1"],
+  listings: 529,
+  filters: {},
+  gifts: [
+    { id: "1", name: "Plush Pepe", count: 248, image: "demo/plushpepe.webp" },
+    { id: "2", name: "Heart Locket", count: 91, image: "demo/heartlocket.webp" },
+    { id: "3", name: "Eternal Rose", count: 56, image: "demo/eternalrose.webp" },
+    { id: "4", name: "Durov's Cap", count: 134, image: "demo/durovscap.webp" }
+  ]
+};
+const list = document.getElementById("gift-list");
+const search = document.getElementById("search");
+const all = document.getElementById("watch-all");
+const notice = document.getElementById("notice");
+const sort = document.getElementById("sort");
+const panel = document.getElementById("filter-panel");
+const pickerOverlay = document.getElementById("picker-overlay");
+const pickerSheet = document.querySelector(".picker-sheet");
+const pickerShade = document.querySelector(".picker-shade");
+const pickerGrip = document.getElementById("picker-grip");
+const pickerQuery = document.getElementById("picker-query");
+const pickerList = document.getElementById("picker-list");
+const themeButton = document.getElementById("theme-button");
+const themeMenu = document.getElementById("theme-menu");
+let traitOptions = { backdrops: [], patterns: [] };
+let traitSelection = { backdrop: "", pattern: "" };
+let pickerType = null;
+let filterGift = null;
+let filterGiftId = null;
+let state = null;
+let busy = false;
+let closeTimer = null;
+let gripStartY = null;
+let gripDistance = 0;
+
+function setTheme(theme) {
+  if (!["green", "brown", "peach", "blue"].includes(theme)) return;
+  document.documentElement.dataset.theme = theme;
+  document.querySelector('meta[name="theme-color"]').content =
+    { green: "#101513", brown: "#171210", peach: "#1a1316", blue: "#101821" }[theme];
+  for (const button of themeMenu.querySelectorAll("[data-theme]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.theme === theme));
+  }
+  try { localStorage.setItem("market-theme", theme); } catch (_) { /* file preview may block storage */ }
+}
+
+try { setTheme(localStorage.getItem("market-theme") || "green"); }
+catch (_) { setTheme("green"); }
+
+function closeThemeMenu() {
+  themeMenu.hidden = true;
+  themeButton.setAttribute("aria-expanded", "false");
+}
+
+themeButton.addEventListener("click", () => {
+  themeMenu.hidden = !themeMenu.hidden;
+  themeButton.setAttribute("aria-expanded", String(!themeMenu.hidden));
+});
+themeMenu.addEventListener("click", event => {
+  const choice = event.target.closest("[data-theme]");
+  if (choice) {
+    const change = () => setTheme(choice.dataset.theme);
+    if (document.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      document.startViewTransition(change);
+    } else change();
+    closeThemeMenu();
+  }
+});
+document.addEventListener("click", event => {
+  if (!event.target.closest(".theme-wrap")) closeThemeMenu();
+});
+
+webapp?.ready();
+webapp?.expand();
+
+function showNotice(message) {
+  notice.textContent = message;
+  notice.hidden = !message;
+}
+
+async function api(path, body) {
+  if (isStaticSite) {
+    if (path.startsWith("/api/attributes")) {
+      const id = new URL(path, location.href).searchParams.get("id");
+      return staticCatalog.attributes[id] || { backdrops: [], patterns: [] };
+    }
+    if (path === "/api/watch") {
+      if (body.mode === "all") staticState.all = body.enabled;
+      if (body.mode === "gift") {
+        staticState.all = false;
+        const selected = new Set(staticState.selected.map(String));
+        if (body.enabled) selected.add(String(body.id));
+        else selected.delete(String(body.id));
+        staticState.selected = [...selected];
+      }
+      return { ok: true };
+    }
+    if (path === "/api/filter") {
+      staticState.filters[String(body.id)] = { max_ton: body.max_ton, max_stars: body.max_stars,
+        backdrop_id: body.backdrop_id, pattern_id: body.pattern_id };
+      return { ok: true };
+    }
+    return JSON.parse(JSON.stringify(staticState));
+  }
+  if (isLocalPreview) {
+    if (path.startsWith("/api/attributes")) return {
+      backdrops: [{ id: "10", name: "Изумрудный", center: "#42776d", edge: "#142f35" },
+        { id: "11", name: "Синий", center: "#4b75aa", edge: "#1c2b54" },
+        { id: "12", name: "Золотой", center: "#ad8746", edge: "#43321c" }],
+      patterns: [{ id: "20", name: "Звёзды", image: "demo/stars.svg" },
+        { id: "21", name: "Цветы", image: "demo/flowers.svg" }]
+    };
+    if (path === "/api/filter") {
+      previewState.filters[body.id] = { max_ton: body.max_ton, max_stars: body.max_stars,
+        backdrop_id: body.backdrop_id, pattern_id: body.pattern_id };
+      return { ok: true };
+    }
+    if (path === "/api/watch") {
+      if (body.mode === "all") previewState.all = body.enabled;
+      if (body.mode === "gift") {
+        previewState.all = false;
+        const selected = new Set(previewState.selected);
+        if (body.enabled) selected.add(body.id);
+        else selected.delete(body.id);
+        previewState.selected = [...selected];
+      }
+      return { ok: true };
+    }
+    return JSON.parse(JSON.stringify(previewState));
+  }
+  const response = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: { "Authorization": `tma ${initData}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+    cache: "no-store"
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Не удалось загрузить данные");
+  return result;
+}
+
+function render() {
+  if (!state) return;
+  const selected = new Set(state.selected.map(String));
+  document.getElementById("watch-count").textContent = state.all ? "ВСЕ" : String(selected.size);
+  document.getElementById("seen-count").textContent = new Intl.NumberFormat("ru-RU").format(state.listings);
+  document.getElementById("total-count").textContent = `${state.gifts.length} видов`;
+  all.checked = state.all;
+  all.disabled = busy;
+  const query = search.value.trim().toLocaleLowerCase("ru");
+  const gifts = state.gifts.filter(g => g.name.toLocaleLowerCase("ru").includes(query));
+  if (sort.value === "count-desc") gifts.sort((a, b) => b.count - a.count);
+  else if (sort.value === "count-asc") gifts.sort((a, b) => a.count - b.count);
+  else gifts.sort((a, b) => a.name.localeCompare(b.name, "ru"));
+  list.replaceChildren();
+  if (!gifts.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = query ? "По этому запросу подарков нет" : "Коллекции пока не загружены";
+    list.append(empty);
+    return;
+  }
+  for (const gift of gifts) {
+    const active = !state.all && selected.has(gift.id);
+    const item = document.createElement("div");
+    item.className = "gift-item";
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `gift-row${active ? " selected" : ""}`;
+    row.setAttribute("aria-pressed", String(active));
+    row.setAttribute("aria-label", `${gift.name}, ${active ? "отслеживается" : "не отслеживается"}`);
+    row.disabled = busy;
+    const icon = document.createElement("span");
+    icon.className = "gift-icon";
+    icon.setAttribute("aria-hidden", "true");
+    const picture = document.createElement("img");
+    picture.src = gift.image || "gift-placeholder.svg";
+    picture.alt = "";
+    picture.loading = "lazy";
+    picture.onerror = () => { picture.onerror = null; picture.src = "gift-placeholder.svg"; };
+    icon.append(picture);
+    const info = document.createElement("span");
+    info.className = "gift-info";
+    const name = document.createElement("span");
+    name.className = "gift-name";
+    name.textContent = gift.name;
+    const sub = document.createElement("span");
+    sub.className = "gift-sub";
+    sub.textContent = `${new Intl.NumberFormat("ru-RU").format(gift.count)} лотов на продаже`;
+    info.append(name, sub);
+    const check = document.createElement("span");
+    check.className = "check";
+    check.setAttribute("aria-hidden", "true");
+    check.textContent = active ? "✓" : "";
+    row.append(icon, info, check);
+    row.addEventListener("click", () => change({ mode: "gift", id: gift.id, enabled: !active }));
+    const filter = document.createElement("button");
+    filter.type = "button";
+    filter.className = "filter-button";
+    filter.textContent = "⚙";
+    filter.title = `Фильтры: ${gift.name}`;
+    filter.setAttribute("aria-label", `Фильтры: ${gift.name}`);
+    filter.addEventListener("click", () => openFilters(gift));
+    item.append(row, filter);
+    list.append(item);
+  }
+}
+
+function selectedOption(type) {
+  const options = type === "backdrop" ? traitOptions.backdrops : traitOptions.patterns;
+  return options.find(option => String(option.id) === traitSelection[type]) || null;
+}
+
+function updateTraitPreview() {
+  const backdrop = selectedOption("backdrop");
+  const pattern = selectedOption("pattern");
+  const art = document.getElementById("preview-art");
+  const patternLayer = document.getElementById("preview-pattern");
+  art.style.setProperty("--center", backdrop?.center || "#314536");
+  art.style.setProperty("--edge", backdrop?.edge || "#16271d");
+  patternLayer.style.backgroundImage = pattern?.image
+    ? `url("${pattern.image}"), radial-gradient(circle, #e1f4d0 2px, transparent 3px)`
+    : pattern ? "radial-gradient(circle, #e1f4d0 2px, transparent 3px)" : "";
+  patternLayer.classList.toggle("has-pattern", !!pattern);
+  document.getElementById("preview-backdrop-name").textContent = backdrop?.name || "Любой фон";
+  document.getElementById("preview-pattern-name").textContent = pattern?.name || "Любой узор";
+  document.getElementById("backdrop-value").textContent = backdrop?.name || "Любой фон";
+  document.getElementById("pattern-value").textContent = pattern?.name || "Любой узор";
+  art.classList.remove("preview-change");
+  void art.offsetWidth;
+  art.classList.add("preview-change");
+}
+
+function closePicker(fromDrag = false) {
+  if (pickerOverlay.hidden || closeTimer) return;
+  const returnFocus = pickerType === "backdrop" ? document.getElementById("backdrop-picker") : document.getElementById("pattern-picker");
+  if (fromDrag) {
+    pickerOverlay.classList.add("is-drag-closing");
+    pickerSheet.style.transition = "transform .24s ease-in";
+    pickerShade.style.transition = "opacity .24s ease-in";
+    pickerSheet.style.transform = "translateY(100%)";
+    pickerShade.style.opacity = "0";
+  } else {
+    pickerSheet.style.animation = "";
+    pickerSheet.style.transform = "";
+    pickerOverlay.classList.add("is-closing");
+  }
+  closeTimer = setTimeout(() => {
+    pickerOverlay.hidden = true;
+    pickerOverlay.classList.remove("is-closing", "is-drag-closing");
+    pickerSheet.style.transition = pickerSheet.style.transform = pickerSheet.style.animation = "";
+    pickerShade.style.transition = pickerShade.style.opacity = "";
+    pickerType = null;
+    pickerQuery.value = "";
+    document.body.classList.remove("picker-open");
+    closeTimer = null;
+    returnFocus.focus({ preventScroll: true });
+  }, 250);
+}
+
+function renderPickerList() {
+  if (!pickerType) return;
+  const options = pickerType === "backdrop" ? traitOptions.backdrops : traitOptions.patterns;
+  const query = pickerQuery.value.trim().toLocaleLowerCase("ru");
+  const visible = [{ id: "", name: pickerType === "backdrop" ? "Любой фон" : "Любой узор" }, ...options]
+    .filter(option => option.name.toLocaleLowerCase("ru").includes(query));
+  pickerList.replaceChildren();
+  if (!visible.length) {
+    const empty = document.createElement("p");
+    empty.className = "picker-empty";
+    empty.textContent = "Ничего не найдено";
+    pickerList.append(empty);
+  }
+  for (const [index, option] of visible.entries()) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "picker-option";
+    row.style.animationDelay = `${Math.min(index, 8) * 25}ms`;
+    row.setAttribute("aria-pressed", String(traitSelection[pickerType === "backdrop" ? "backdrop" : "pattern"] === String(option.id)));
+    const swatch = document.createElement("span");
+    swatch.className = pickerType === "backdrop" ? "picker-swatch backdrop-swatch" : "picker-swatch pattern-swatch";
+    if (pickerType === "backdrop" && option.center) {
+      swatch.style.background = `radial-gradient(circle, ${option.center}, ${option.edge})`;
+    } else if (pickerType === "pattern" && option.image?.startsWith("demo/")) {
+      swatch.style.backgroundImage = `url("${option.image}")`;
+    }
+    const name = document.createElement("span");
+    name.textContent = option.name;
+    const tick = document.createElement("span");
+    tick.className = "picker-tick";
+    tick.textContent = row.getAttribute("aria-pressed") === "true" ? "✓" : "";
+    row.append(swatch, name, tick);
+    row.addEventListener("click", () => {
+      traitSelection[pickerType === "backdrop" ? "backdrop" : "pattern"] = String(option.id);
+      updateTraitPreview();
+      closePicker();
+      webapp?.HapticFeedback?.selectionChanged();
+    });
+    pickerList.append(row);
+  }
+}
+
+function openPicker(type) {
+  if (!filterGiftId) return;
+  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+  pickerOverlay.classList.remove("is-closing", "is-drag-closing");
+  pickerSheet.style.transition = pickerSheet.style.transform = pickerSheet.style.animation = "";
+  pickerShade.style.transition = pickerShade.style.opacity = "";
+  pickerType = type;
+  document.getElementById("picker-title").textContent = type === "backdrop" ? "Выбери фон" : "Выбери узор";
+  pickerOverlay.hidden = false;
+  document.body.classList.add("picker-open");
+  renderPickerList();
+  pickerQuery.focus();
+}
+
+async function openFilters(gift) {
+  filterGiftId = gift.id;
+  filterGift = gift;
+  panel.hidden = false;
+  document.getElementById("filter-gift-name").textContent = gift.name;
+  document.getElementById("preview-image").src = gift.image || "gift-placeholder.svg";
+  document.getElementById("filter-save").disabled = true;
+  document.getElementById("backdrop-picker").disabled = true;
+  document.getElementById("pattern-picker").disabled = true;
+  document.getElementById("backdrop-value").textContent = "Загрузка…";
+  document.getElementById("pattern-value").textContent = "Загрузка…";
+  panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    const options = await api(`/api/attributes?id=${encodeURIComponent(gift.id)}`);
+    if (filterGiftId !== gift.id) return;
+    traitOptions = options;
+    const current = state.filters?.[gift.id] || {};
+    document.getElementById("max-ton").value = current.max_ton || "";
+    document.getElementById("max-stars").value = current.max_stars || "";
+    traitSelection = { backdrop: String(current.backdrop_id || ""), pattern: String(current.pattern_id || "") };
+    updateTraitPreview();
+    document.getElementById("backdrop-picker").disabled = false;
+    document.getElementById("pattern-picker").disabled = false;
+    document.getElementById("filter-save").disabled = false;
+  } catch (error) {
+    showNotice(error.message);
+    panel.hidden = true;
+  }
+}
+
+async function saveFilters(clear = false) {
+  if (!filterGiftId || busy) return;
+  const id = filterGiftId;
+  const body = { id, max_ton: clear ? "" : document.getElementById("max-ton").value,
+    max_stars: clear ? "" : document.getElementById("max-stars").value,
+    backdrop_id: clear ? "" : traitSelection.backdrop,
+    pattern_id: clear ? "" : traitSelection.pattern };
+  if ([body.max_ton, body.max_stars].some(v => v && (!Number.isFinite(Number(v)) || Number(v) < 0))) {
+    showNotice("Цена должна быть неотрицательным числом");
+    return;
+  }
+  busy = true;
+  document.getElementById("filter-save").disabled = true;
+  try {
+    await api("/api/filter", body);
+    if (!state.all && !state.selected.map(String).includes(id)) {
+      await api("/api/watch", { mode: "gift", id, enabled: true });
+    }
+    await refresh();
+    panel.hidden = true;
+    filterGiftId = null;
+    showNotice(isStaticSite ? "Выбор готов. Нажми «Применить в боте» внизу страницы." :
+      clear ? "Фильтры сброшены" : "Фильтры сохранены. Новые подходящие лоты придут в чат.");
+  } catch (error) {
+    showNotice(error.message);
+  } finally {
+    busy = false;
+    document.getElementById("filter-save").disabled = false;
+    render();
+  }
+}
+
+async function refresh() {
+  state = await api("/api/state");
+  document.getElementById("live").innerHTML = isStaticSite
+    ? '<span class="live-dot"></span>Мини‑апп'
+    : isLocalPreview
+    ? '<span class="live-dot"></span>Демо'
+    : '<span class="live-dot"></span>Сканирование';
+  render();
+}
+
+async function change(body) {
+  if (busy) return;
+  busy = true;
+  showNotice("");
+  render();
+  try {
+    await api("/api/watch", body);
+    await refresh();
+    webapp?.HapticFeedback?.selectionChanged();
+  } catch (error) {
+    showNotice(error.message);
+    all.checked = !!state?.all;
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+all.addEventListener("change", () => change({ mode: "all", enabled: all.checked }));
+search.addEventListener("input", render);
+sort.addEventListener("change", render);
+document.getElementById("filter-close").addEventListener("click", () => { panel.hidden = true; filterGiftId = null; });
+document.getElementById("filter-save").addEventListener("click", () => saveFilters());
+document.getElementById("filter-clear").addEventListener("click", () => saveFilters(true));
+document.getElementById("backdrop-picker").addEventListener("click", () => openPicker("backdrop"));
+document.getElementById("pattern-picker").addEventListener("click", () => openPicker("pattern"));
+document.getElementById("static-apply").addEventListener("click", () => {
+  if (!isStaticSite) return;
+  if (!webapp?.sendData || !new URLSearchParams(location.search).has("state")) {
+    showNotice("Открой мини‑апп через кнопку в чате с ботом, чтобы применить настройки.");
+    return;
+  }
+  const filters = Object.fromEntries(Object.entries(staticState.filters).filter(([, values]) =>
+    values && Object.values(values).some(Boolean)));
+  const payload = JSON.stringify({ v: 1, all: staticState.all,
+    selected: staticState.selected.map(Number), filters });
+  if (new TextEncoder().encode(payload).length > 4096) {
+    showNotice("Слишком много фильтров для одной отправки. Уменьши их число и попробуй снова.");
+    return;
+  }
+  webapp.sendData(payload);
+});
+document.getElementById("picker-close").addEventListener("click", () => closePicker());
+document.querySelector(".picker-shade").addEventListener("click", () => closePicker());
+pickerQuery.addEventListener("input", renderPickerList);
+let skipGripClick = false;
+pickerGrip.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || closeTimer) return;
+  gripStartY = event.clientY;
+  gripDistance = 0;
+  skipGripClick = false;
+  pickerGrip.setPointerCapture(event.pointerId);
+  pickerSheet.style.animation = "none";
+});
+pickerGrip.addEventListener("pointermove", event => {
+  if (gripStartY === null) return;
+  gripDistance = Math.max(0, event.clientY - gripStartY);
+  pickerSheet.style.transform = `translateY(${gripDistance}px)`;
+  pickerShade.style.opacity = String(Math.max(.2, 1 - gripDistance / 350));
+});
+pickerGrip.addEventListener("pointerup", () => {
+  if (gripStartY === null) return;
+  gripStartY = null;
+  skipGripClick = gripDistance > 8;
+  if (gripDistance > 85) closePicker(true);
+  else {
+    pickerSheet.style.transition = "transform .28s cubic-bezier(.2,.8,.2,1)";
+    pickerSheet.style.transform = "translateY(0)";
+    pickerShade.style.transition = "opacity .28s ease";
+    pickerShade.style.opacity = "1";
+  }
+});
+pickerGrip.addEventListener("pointercancel", () => {
+  gripStartY = null;
+  pickerSheet.style.transform = "translateY(0)";
+  pickerShade.style.opacity = "1";
+});
+pickerGrip.addEventListener("click", () => {
+  if (skipGripClick) { skipGripClick = false; return; }
+  closePicker();
+});
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  if (!pickerOverlay.hidden) closePicker();
+  else if (!themeMenu.hidden) closeThemeMenu();
+});
+if (isStaticSite) {
+  document.getElementById("static-actions").hidden = false;
+  fetch("catalog.json", { cache: "no-store" }).then(response => {
+    if (!response.ok) throw new Error("Каталог подарков не загрузился");
+    return response.json();
+  }).then(catalog => {
+    staticCatalog = catalog;
+    let saved = {};
+    try {
+      const encoded = new URLSearchParams(location.search).get("state") || "";
+      if (encoded) saved = JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")));
+    } catch (_) { /* Opened without a state snapshot */ }
+    staticState = { all: !!saved.all, selected: Array.isArray(saved.selected) ? saved.selected.map(String) : [],
+      filters: saved.filters && typeof saved.filters === "object" ? saved.filters : {},
+      gifts: catalog.gifts || [], listings: 0 };
+    showNotice(webapp ? "Выбирай подарки и фильтры, затем нажми «Применить в боте»." :
+      "Это просмотр сайта. Чтобы сохранить настройки, открой мини‑апп кнопкой в чате с ботом.");
+    return refresh();
+  }).catch(error => showNotice(error.message));
+} else if (isLocalPreview) {
+  showNotice("Демонстрация с примерными подарками. Настройки здесь не влияют на бота.");
+  document.querySelector("footer").firstChild.textContent = "ДЕМО · БЕЗ TELEGRAM ";
+  refresh().then(async () => {
+    if (["#filters", "#backdrops", "#patterns"].includes(location.hash)) {
+      await openFilters(previewState.gifts[0]);
+      if (location.hash === "#backdrops") openPicker("backdrop");
+      if (location.hash === "#patterns") openPicker("pattern");
+    }
+  }).catch(error => showNotice(error.message));
+} else if (!initData) {
+  document.getElementById("live").classList.add("offline");
+  document.getElementById("live").textContent = "Нет доступа";
+  showNotice("Открой мини‑апп через кнопку «Маркет» в чате со своим Telegram‑ботом.");
+  list.innerHTML = '<p class="empty">Данные доступны только владельцу бота</p>';
+  all.disabled = true;
+} else {
+  refresh().catch(error => {
+    document.getElementById("live").classList.add("offline");
+    document.getElementById("live").textContent = "Нет связи";
+    showNotice(error.message);
+  });
+}
