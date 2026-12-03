@@ -1,4 +1,4 @@
-"""Telegram collectible gift resale alerts with an owner-only bot menu."""
+"""Telegram collectible gift resale alerts and per-user bot controls."""
 
 import asyncio
 import base64
@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, replace
@@ -393,25 +394,93 @@ def gift_name(gift) -> str:
     return getattr(gift, "title", None) or f"Подарок {gift.id}"
 
 
+GIFT_EMOJI = {
+    "cup": "🏆", "brick": "🧱", "shard": "💎", "candle": "🕯️", "box": "📦",
+    "year": "🎆", "binky": "🍼", "ring": "💍", "tie": "🎀", "muffin": "🧁",
+    "cane": "🍬", "flame": "🔥", "clover": "🍀", "cookie": "🍪", "ball": "🔮",
+    "charm": "💘", "calendar": "📅", "cap": "🧢", "glasses": "👓", "egg": "🥚",
+    "skull": "💀", "rose": "🌹", "eye": "🧿", "amulet": "🪬", "pen": "🖊️",
+    "broom": "🧹", "socks": "🧦", "lamp": "🪔", "star": "⭐", "brownie": "🍫",
+    "heart": "❤️", "helmet": "🪖", "pot": "🫖", "horse": "🐴", "drink": "🥤",
+    "cake": "🎂", "lollipop": "🍭", "cream": "🍦", "key": "🗝️", "ramen": "🍜",
+    "gem": "💎", "dryer": "💨", "bunny": "🐰", "hat": "🎩", "bells": "🔔",
+    "chimp": "🐵", "bundle": "🎀", "frog": "🐸", "figure": "🗽", "sword": "⚔️",
+    "pop": "🍭", "bag": "👜", "potion": "🧪", "rider": "🏍️", "snake": "🐍",
+    "bouquet": "💐", "pumpkin": "🎃", "arm": "💪", "oscar": "🏆", "pack": "🎒",
+    "moon": "🌙", "mask": "🎭", "bracelet": "📿", "sparkler": "🎇", "perfume": "🧴",
+    "pepe": "🐸", "float": "🛟", "peach": "🍑", "posy": "💐", "bird": "🐦",
+    "player": "🎵", "dog": "🐕", "jar": "🏺", "flower": "🌸", "cat": "🐈",
+    "tongue": "👅", "stilettos": "👠", "cigar": "🚬", "globe": "🌐", "mittens": "🧤",
+    "wine": "🍷", "basket": "🧺", "agaric": "🍄", "notepad": "📝", "rocket": "🚀",
+    "board": "🛹", "watch": "⌚", "gadget": "🎮", "book": "📚", "bear": "🧸",
+    "strike": "🥊", "medal": "🏅", "doll": "🪆", "sign": "🤟", "cupcake": "🧁",
+    "wreath": "🎄", "witch": "🧙", "stocking": "🧦", "santa": "🎅", "snoop": "🐕",
+    "papakha": "🧢", "locket": "💗", "bell": "🔔",
+}
+
+
+def gift_emoji(gift) -> str:
+    name = gift_name(gift).lower()
+    for word, emoji in GIFT_EMOJI.items():
+        if re.search(rf"\b{re.escape(word)}\b", name):
+            return emoji
+    sticker = getattr(gift, "sticker", None)
+    for attribute in getattr(sticker, "attributes", []):
+        if getattr(attribute, "alt", None):
+            return attribute.alt
+    return "🎁"
+
+
+def welcome_menu(db: sqlite3.Connection, user_id: int, site_url: str | None = None):
+    all_on = setting(db, "all", user_id=user_id) == "1"
+    count = len(watched_ids(db, user_id))
+    following = "все коллекции" if all_on else f"коллекций: {count}"
+    buttons = [[Button.inline("🎁 Посмотреть подарки", b"catalog")],
+               [Button.inline("🔎 Найти подарок", b"search")]]
+    if site_url:
+        buttons.append([Button.inline("🌐 Открыть мини‑апп", b"app")])
+    buttons.append([Button.inline("✖ Закрыть меню", b"close")])
+    text = ("👋 Привет! Я слежу за новыми лотами и изменением цен на маркете подарков Telegram.\n\n"
+            "Выбери подарки, цену, фон и узор — подходящие объявления со ссылкой пришлю сюда, в чат. "
+            "Имя продавца покажу, когда оно доступно в Telegram.\n\n"
+            f"Сейчас отслеживается: {following}.")
+    return text, buttons
+
+
+def search_prompt():
+    return ("🔎 Напиши название подарка следующим сообщением. Я удалю запрос из чата и покажу найденные коллекции здесь.",
+            [[Button.inline("🎁 Все подарки", b"catalog")],
+             [Button.inline("🏠 На главную", b"home")]])
+
+
 def menu(db: sqlite3.Connection, gifts: list, page: int = 0, user_id: int | None = None,
          site_url: str | None = None):
     selected = watched_ids(db, user_id)
     all_on = setting(db, "all", user_id=user_id) == "1"
-    pages = max(1, (len(gifts) + PAGE_SIZE - 1) // PAGE_SIZE)
+    query = setting(db, "search_query", user_id=user_id).strip().casefold()
+    shown = [gift for gift in gifts if query in gift_name(gift).casefold()]
+    pages = max(1, (len(shown) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, pages - 1))
-    buttons = [[Button.inline(("✅ " if all_on else "⬜ ") + "Все подарки", b"all")]]
-    for gift in gifts[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
-        label = ("✅ " if gift.id in selected and not all_on else "⬜ ") + gift_name(gift)
+    buttons = [[Button.inline("✅ Все подарки включены" if all_on else "🌍 Следить за всеми", b"all")],
+               [Button.inline("🔎 Найти подарок", b"search")]]
+    if query:
+        buttons.append([Button.inline("✖ Сбросить поиск", b"search_clear")])
+    for gift in shown[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
+        label = ("✅ " if gift.id in selected and not all_on else "") + gift_emoji(gift) + " " + gift_name(gift)
         buttons.append([Button.inline(label[:45], f"gift:{gift.id}:{page}".encode()),
                         Button.inline("⚙", f"filter:{gift.id}:{page}".encode())])
-    buttons.append([Button.inline("◀", f"page:{page-1}".encode()),
-                    Button.inline(f"{page+1}/{pages}", b"noop"),
-                    Button.inline("▶", f"page:{page+1}".encode())])
+    if len(shown) > PAGE_SIZE:
+        buttons.append([Button.inline("◀", f"page:{page-1}".encode()),
+                        Button.inline(f"{page+1}/{pages}", b"noop"),
+                        Button.inline("▶", f"page:{page+1}".encode())])
     if site_url:
         buttons.append([Button.inline("🌐 Открыть мини‑апп", b"app")])
+    buttons.append([Button.inline("🏠 На главную", b"home")])
     buttons.append([Button.inline("✖ Закрыть меню", b"close")])
     mode = "все подарки" if all_on else f"выбрано: {len(selected)}"
-    return f"🎁 Отслеживание лотов · {mode}\nВыбери подарки или включи «Все подарки». ⚙ — цена, фон и узор. Новые лоты придут сюда.", buttons
+    heading = f"🔎 Результаты: {query} · {len(shown)}" if query else f"🎁 Каталог подарков · {len(gifts)} коллекций"
+    empty = "\nНичего не найдено. Попробуй другое название." if not shown else ""
+    return f"{heading}\nОтслеживание: {mode}. Нажми на подарок, чтобы выбрать его; ⚙ — цена, фон и узор.{empty}", buttons
 
 
 def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url: str) -> str:
@@ -660,6 +729,9 @@ async def main() -> None:
             return
         user_id = event.sender_id
         register_subscriber(db, user_id)
+        save_setting(db, "dashboard_view", "home", user_id=user_id)
+        save_setting(db, "awaiting_search", "0", user_id=user_id)
+        save_setting(db, "search_query", "", user_id=user_id)
         previous = db.execute("SELECT dashboard_id FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()[0]
         if previous:
             try:
@@ -672,7 +744,7 @@ async def main() -> None:
                 await bot.delete_messages(user_id, [previous_launcher])
             except Exception:
                 LOG.warning("Could not remove previous app launcher for %s", user_id)
-        text, buttons = menu(db, gifts, user_id=user_id, site_url=config.site_url)
+        text, buttons = welcome_menu(db, user_id, config.site_url)
         dashboard = await event.respond(text, buttons=buttons)
         db.execute("UPDATE subscribers SET dashboard_id = ?, launcher_id = NULL WHERE user_id = ?", (dashboard.id, user_id))
         db.commit()
@@ -680,6 +752,36 @@ async def main() -> None:
             await event.delete()
         except Exception:
             LOG.debug("Could not remove /start command from %s", user_id)
+
+    @bot.on(events.NewMessage())
+    async def search_message(event):
+        if not event.is_private or event.out or (event.raw_text or "").startswith("/"):
+            return
+        user_id = event.sender_id
+        if setting(db, "awaiting_search", user_id=user_id) != "1":
+            return
+        query = " ".join(event.raw_text.split())[:80]
+        if not query:
+            return
+        save_setting(db, "search_query", query, user_id=user_id)
+        save_setting(db, "awaiting_search", "0", user_id=user_id)
+        save_setting(db, "dashboard_view", "catalog", user_id=user_id)
+        try:
+            await event.delete()
+        except Exception:
+            LOG.debug("Could not remove search query from %s", user_id)
+        text, buttons = menu(db, gifts, user_id=user_id, site_url=config.site_url)
+        row = db.execute("SELECT dashboard_id FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()
+        try:
+            if not row or not row[0]:
+                raise ValueError("Dashboard missing")
+            await bot.edit_message(user_id, row[0], text, buttons=buttons)
+        except MessageNotModifiedError:
+            pass
+        except Exception:
+            dashboard = await bot.send_message(user_id, text, buttons=buttons)
+            db.execute("UPDATE subscribers SET dashboard_id = ? WHERE user_id = ?", (dashboard.id, user_id))
+            db.commit()
 
     @bot.on(events.CallbackQuery)
     async def callback(event):
@@ -691,8 +793,15 @@ async def main() -> None:
         if data == "close":
             await event.answer()
             await event.delete()
-            db.execute("UPDATE subscribers SET dashboard_id = NULL WHERE user_id = ?", (user_id,))
+            old_launcher = db.execute("SELECT launcher_id FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()[0]
+            if old_launcher:
+                try:
+                    await bot.delete_messages(user_id, [old_launcher])
+                except Exception:
+                    LOG.debug("Could not remove app launcher from %s", user_id)
+            db.execute("UPDATE subscribers SET dashboard_id = NULL, launcher_id = NULL WHERE user_id = ?", (user_id,))
             db.commit()
+            save_setting(db, "awaiting_search", "0", user_id=user_id)
             return
         if data == "app":
             if not config.site_url:
@@ -716,7 +825,22 @@ async def main() -> None:
         page = 0
         gift = None
         view = None
-        if data == "all":
+        if data == "home":
+            save_setting(db, "dashboard_view", "home", user_id=user_id)
+            save_setting(db, "awaiting_search", "0", user_id=user_id)
+            view = welcome_menu(db, user_id, config.site_url)
+        elif data == "catalog":
+            save_setting(db, "dashboard_view", "catalog", user_id=user_id)
+            save_setting(db, "awaiting_search", "0", user_id=user_id)
+            save_setting(db, "search_query", "", user_id=user_id)
+        elif data == "search":
+            save_setting(db, "dashboard_view", "search", user_id=user_id)
+            save_setting(db, "awaiting_search", "1", user_id=user_id)
+            view = search_prompt()
+        elif data == "search_clear":
+            save_setting(db, "search_query", "", user_id=user_id)
+            save_setting(db, "dashboard_view", "catalog", user_id=user_id)
+        elif data == "all":
             save_setting(db, "all", "0" if setting(db, "all", user_id=user_id) == "1" else "1", user_id=user_id)
         elif data.startswith("gift:"):
             try:
@@ -847,7 +971,13 @@ async def main() -> None:
         db.execute("UPDATE subscribers SET launcher_id = NULL WHERE user_id = ?", (user_id,))
         db.commit()
         if row[0]:
-            text, buttons = menu(db, gifts, user_id=user_id, site_url=config.site_url)
+            current_view = setting(db, "dashboard_view", "home", user_id=user_id)
+            if current_view == "home":
+                text, buttons = welcome_menu(db, user_id, config.site_url)
+            elif current_view == "search":
+                text, buttons = search_prompt()
+            else:
+                text, buttons = menu(db, gifts, user_id=user_id, site_url=config.site_url)
             try:
                 await bot.edit_message(user_id, row[0], text, buttons=buttons)
             except MessageNotModifiedError:

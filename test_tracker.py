@@ -58,10 +58,31 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn('@Seller', text)
 
     def test_menu_selection(self):
-        gifts = [SimpleNamespace(id=1, title="Test")]
+        gifts = [SimpleNamespace(id=1, title="Eternal Rose")]
         title, buttons = menu(self.db, gifts)
         self.assertIn("выбрано: 0", title)
-        self.assertEqual(len(buttons), 4)
+        self.assertIn("🌹 Eternal Rose", buttons[2][0].text)
+        self.assertNotIn("⬜", str(buttons))
+        self.assertEqual(buttons[1][0].data, b"search")
+        self.assertEqual(buttons[-2][0].data, b"home")
+
+    def test_welcome_then_search_results(self):
+        gifts = [SimpleNamespace(id=1, title="Eternal Rose"),
+                 SimpleNamespace(id=2, title="Plush Pepe")]
+        title, buttons = tracker.welcome_menu(self.db, 42, "https://example.com")
+        self.assertIn("Привет", title)
+        self.assertEqual(buttons[0][0].data, b"catalog")
+        self.assertEqual(buttons[1][0].data, b"search")
+        self.assertEqual(buttons[2][0].data, b"app")
+        save_setting(self.db, "search_query", "pepe", user_id=42)
+        title, buttons = menu(self.db, gifts, user_id=42)
+        self.assertIn("Результаты: pepe · 1", title)
+        self.assertTrue(any("🐸 Plush Pepe" in button.text for row in buttons for button in row))
+        self.assertFalse(any("Eternal Rose" in button.text for row in buttons for button in row))
+        save_setting(self.db, "search_query", "missing", user_id=42)
+        title, buttons = menu(self.db, gifts, user_id=42)
+        self.assertIn("Ничего не найдено", title)
+        self.assertTrue(any(button.data == b"search_clear" for row in buttons for button in row))
 
     def test_user_settings_are_isolated_across_chat_and_miniapp(self):
         register_subscriber(self.db, 42)
