@@ -190,6 +190,10 @@ body {
 .currency-choice label:hover span { transform: translateY(-2px); border-color: var(--accent); }
 .currency-choice input:checked + span { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
 .currency-choice input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 3px; }
+.global-currency { margin: 12px 0 0; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.global-currency legend { padding: 0 6px; margin-left: 1px; color: var(--muted); font-size: 11px; font-weight: 700; }
+.global-currency label { flex: 1 1 110px; }
+.global-currency span { text-align: center; white-space: nowrap; }
 .filter-panel input:disabled { opacity: .46; cursor: not-allowed; }
 .recent-section { margin: 40px 0 12px; padding-top: 28px; border-top: 1px solid var(--line); }
 .recent-help { margin: 0 0 16px; color: var(--muted); font-size: 12px; line-height: 1.5; }

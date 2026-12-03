@@ -32,6 +32,7 @@
     <section class="controls" aria-labelledby="collections-title">
       <div class="section-title"><div><p class="eyebrow">НАСТРОЙКА ПОИСКА</p><h2 id="collections-title">Коллекции</h2></div><span id="total-count" class="total">—</span></div>
       <label class="all-row" for="watch-all"><span class="all-symbol" aria-hidden="true">∞</span><span class="all-text"><strong>Следить за всеми</strong><small>Проверять каждую доступную коллекцию</small></span><input id="watch-all" type="checkbox"><span class="switch" aria-hidden="true"></span></label>
+      <fieldset class="currency-choice global-currency" id="global-currency"><legend>Валюта для всех подарков</legend><label><input type="radio" name="all-currency" value="all" checked><span>TON и Stars</span></label><label><input type="radio" name="all-currency" value="ton"><span>💎 Только TON</span></label><label><input type="radio" name="all-currency" value="stars"><span>⭐ Только Stars</span></label></fieldset>
       <button id="open-catalog" class="catalog-open" type="button" aria-expanded="false" aria-controls="catalog-panel"><span><strong>Выбрать подарки</strong><small id="selection-summary">Пока ничего не выбрано</small></span><span class="catalog-open-arrow" aria-hidden="true">↗</span></button>
       <div id="notice" class="notice" role="status" hidden></div>
       <div id="catalog-panel" class="catalog-panel" hidden>
@@ -53,7 +54,7 @@
     <section id="recent-section" class="recent-section" aria-labelledby="recent-title"><div class="section-title"><div><p class="eyebrow">МАРКЕТ TELEGRAM</p><h2 id="recent-title">Недавние лоты</h2></div><span id="recent-updated" class="total">Обновление…</span></div><p class="recent-help">Новые объявления появляются здесь после проверки ботом. Данные обновляются по мере работы сканера.</p><div id="recent-list" class="recent-list" aria-live="polite"><p class="empty">Загружаем недавние объявления…</p></div></section>
     <div id="static-actions" class="static-actions" hidden><span>Настройки готовы? Отправь их боту.</span><button id="static-apply" type="button">Применить в боте</button></div>
     <div id="picker-overlay" class="picker-overlay" hidden><div class="picker-shade"></div><section class="picker-sheet" role="dialog" aria-modal="true" aria-labelledby="picker-title"><button id="picker-grip" class="picker-grip" type="button" aria-label="Потяни вниз или нажми, чтобы закрыть"><span class="picker-handle"></span></button><header class="picker-head"><div><p class="eyebrow">ВЫБОР АТРИБУТА</p><h2 id="picker-title">Фон</h2></div><button id="picker-close" type="button" aria-label="Закрыть выбор">×</button></header><label class="picker-search"><span aria-hidden="true">⌕</span><input id="picker-query" type="search" placeholder="Найти вариант" autocomplete="off"></label><div id="picker-list" class="picker-list"></div></section></div>
-    <footer>МАРКЕТ / ТРЕКЕР <span>НАСТРОЙКИ ЧЕРЕЗ TELEGRAM</span></footer>
+    <footer>МАРКЕТ / ТРЕКЕР <span>ЛОКАЛЬНЫЙ МОНИТОРИНГ</span></footer>
   </main>
 </body>
 </html>

@@ -129,12 +129,13 @@ class TrackerTests(unittest.TestCase):
         register_subscriber(self.db, 77)
         self.db.execute("INSERT INTO user_watched VALUES (77, 2)")
         self.db.commit()
-        apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": False,
+        apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": False, "all_currency": "ton",
             "selected": [1], "filters": {"1": {"max_ton": "1.5", "backdrop_id": "10", "currency": "ton"}}}))
         self.assertEqual(watched_ids(self.db, 42), {1})
         self.assertEqual(watched_ids(self.db, 77), {2})
         self.assertEqual(filter_for(self.db, 1, 42)["max_ton"], "1.5")
         self.assertEqual(filter_for(self.db, 1, 42)["currency"], "ton")
+        self.assertEqual(tracker.all_currency_for(self.db, 42), "ton")
         with self.assertRaises(ValueError):
             apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": False,
                 "selected": [999], "filters": {}}))
@@ -156,6 +157,28 @@ class TrackerTests(unittest.TestCase):
         save_filter(self.db, 42, 1, {"max_ton": "0.5"})
         save_setting(self.db, "all", "1", user_id=99)
         self.assertEqual(recipients_for(self.db, 1, gift(), {99}), [77, 99])
+
+    def test_all_gifts_currency_applies_to_every_collection(self):
+        for user_id in (42, 77):
+            register_subscriber(self.db, user_id)
+        save_setting(self.db, "all", "1", user_id=42)
+        save_setting(self.db, "all_currency", "stars", user_id=42)
+        self.db.execute("INSERT INTO user_watched VALUES (77, 1)")
+        self.db.commit()
+        self.assertEqual(recipients_for(self.db, 1, gift(), {42}), [77])
+        stars_gift = gift()
+        stars_gift.resell_amount = [types.StarsAmount(100, 0)]
+        save_filter(self.db, 42, 1, {"currency": "ton"})
+        self.assertEqual(recipients_for(self.db, 1, stars_gift, {42}), [42, 77])
+        self.assertEqual(recipients_for(self.db, 2, stars_gift, {42}), [42])
+
+    def test_status_line_reports_clear_counts(self):
+        record_listings(self.db, 1, [gift()])
+        line = tracker.status_line(self.db, 125, 10, 3, 2, 1, 0, 0)
+        self.assertIn("СОСТОЯНИЕ: работает", line)
+        self.assertIn("проверено: 3/10", line)
+        self.assertIn("лотов в базе: 1", line)
+        self.assertIn("отправлено: 1", line)
 
     def test_price_backdrop_and_pattern_filters(self):
         candidate = gift(price=2_000_000_000)

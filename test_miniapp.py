@@ -59,6 +59,11 @@ class MiniAppTests(unittest.TestCase):
                         self.assertTrue(json.load(response)["ok"])
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
                         self.assertEqual(json.load(response)["selected"], [123])
+                    request = urllib.request.Request(base + "/api/watch", data=json.dumps({"mode": "all_currency", "currency": "stars"}).encode(), headers={**auth, "Content-Type": "application/json"})
+                    with urllib.request.urlopen(request) as response:
+                        self.assertTrue(json.load(response)["ok"])
+                    with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
+                        self.assertEqual(json.load(response)["all_currency"], "stars")
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/attributes?id=123", headers=auth)) as response:
                         self.assertEqual(json.load(response)["backdrops"][0]["name"], "Emerald")
                     with urllib.request.urlopen(base + "/patterns/20") as response:

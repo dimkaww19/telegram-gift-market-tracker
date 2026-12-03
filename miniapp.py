@@ -18,7 +18,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from tracker import DB_PATH, filter_for, gift_name, image_path, save_filter, save_setting, setting, watched_ids
+from tracker import DB_PATH, all_currency_for, filter_for, gift_name, image_path, save_filter, save_setting, setting, watched_ids
 
 LOG = logging.getLogger("gift_tracker.miniapp")
 ROOT = Path(__file__).parent
@@ -154,9 +154,10 @@ def make_handler(bot_token: str, owner_id: int, gifts: list, load_options=None, 
             with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
                 selected = watched_ids(db, user_id)
                 all_on = setting(db, "all", user_id=user_id) == "1"
+                all_currency = all_currency_for(db, user_id)
                 listings = db.execute("SELECT COUNT(*) FROM listings").fetchone()[0]
                 filters = {str(g.id): filter_for(db, g.id, user_id) for g in gifts}
-            self.send_json(200, {"all": all_on, "selected": sorted(selected),
+            self.send_json(200, {"all": all_on, "all_currency": all_currency, "selected": sorted(selected),
                                  "listings": listings,
                                  "filters": filters,
                                  "gifts": [{"id": str(g.id), "name": gift_name(g),
@@ -186,7 +187,10 @@ def make_handler(bot_token: str, owner_id: int, gifts: list, load_options=None, 
                     self.send_json(200, {"ok": True})
                     return
                 mode = data["mode"]
-                if mode == "all" and type(data.get("enabled")) is bool:
+                if mode == "all_currency" and data.get("currency") in ("all", "ton", "stars"):
+                    with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                        save_setting(db, "all_currency", data["currency"], user_id=user_id)
+                elif mode == "all" and type(data.get("enabled")) is bool:
                     with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
                         save_setting(db, "all", "1" if data["enabled"] else "0", user_id=user_id)
                 elif mode == "gift" and type(data.get("enabled")) is bool:

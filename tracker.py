@@ -159,6 +159,11 @@ def filter_for(db: sqlite3.Connection, gift_id: int, user_id: int | None = None)
     return values
 
 
+def all_currency_for(db: sqlite3.Connection, user_id: int) -> str:
+    value = setting(db, "all_currency", "all", user_id=user_id)
+    return value if value in ("all", "ton", "stars") else "all"
+
+
 def filter_is_active(criteria: dict) -> bool:
     return criteria.get("currency", "all") != "all" or any(
         criteria.get(key) for key in ("max_ton", "max_stars", "backdrop_id", "pattern_id"))
@@ -412,6 +417,17 @@ def recent_feed_payload(db: sqlite3.Connection) -> dict:
     return {"updated_at": items[0]["seen_at"] if items else None, "items": items}
 
 
+def status_line(db: sqlite3.Connection, catalog_size: int, targets: int, checked: int,
+                new_lots: int, sent: int, timeouts: int, errors: int) -> str:
+    known = db.execute("SELECT count(*) FROM listings").fetchone()[0]
+    pending = db.execute("SELECT count(*) FROM pending_alerts").fetchone()[0]
+    state = "работает" if targets else "ждёт подписки"
+    return (f"СОСТОЯНИЕ: {state} | коллекций: {catalog_size} | отслеживается: {targets} | "
+            f"проверено: {checked}/{targets} | лотов в базе: {known} | "
+            f"новых за запуск: {new_lots} | отправлено: {sent} | очередь: {pending} | "
+            f"тайм-аутов: {timeouts} | ошибок: {errors}")
+
+
 def owner_entity(gift, users: list, chats: list):
     owner = gift.owner_id
     if isinstance(owner, types.PeerUser):
@@ -561,6 +577,11 @@ def menu(db: sqlite3.Connection, gifts: list, page: int = 0, user_id: int | None
     page = max(0, min(page, pages - 1))
     buttons = [[Button.inline("✅ Все подарки включены" if all_on else "🌍 Следить за всеми", b"all")],
                [Button.inline("🔎 Найти подарок", b"search")]]
+    if all_on and user_id is not None:
+        currency = all_currency_for(db, user_id)
+        buttons.insert(1, [Button.inline(("✅ " if currency == mode else "") + label,
+                                         f"all_currency:{mode}".encode())
+                           for mode, label in (("all", "Всё"), ("ton", "💎 TON"), ("stars", "⭐ Stars"))])
     if query:
         buttons.append([Button.inline("✖ Сбросить поиск", b"search_clear")])
     for gift in shown[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
@@ -583,6 +604,7 @@ def menu(db: sqlite3.Connection, gifts: list, page: int = 0, user_id: int | None
 
 def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url: str) -> str:
     state = {"all": setting(db, "all", user_id=user_id) == "1",
+             "all_currency": all_currency_for(db, user_id),
              "selected": sorted(watched_ids(db, user_id)),
              "filters": {str(g.id): filter_for(db, g.id, user_id) for g in gifts
                          if filter_is_active(filter_for(db, g.id, user_id))}}
@@ -600,6 +622,9 @@ def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw
         raise ValueError("Неверные настройки")
     if payload.get("v") != 1 or type(payload.get("all")) is not bool:
         raise ValueError("Неверные настройки")
+    all_currency = payload.get("all_currency", "all")
+    if all_currency not in ("all", "ton", "stars"):
+        raise ValueError("Неверная валюта для всех подарков")
     allowed = {g.id for g in gifts}
     selected = payload.get("selected")
     filters = payload.get("filters")
@@ -618,6 +643,7 @@ def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw
         db.execute("DELETE FROM user_watched WHERE user_id = ?", (user_id,))
         db.executemany("INSERT INTO user_watched VALUES (?, ?)", ((user_id, gift_id) for gift_id in selected_ids))
         db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'all', ?)", (user_id, "1" if payload["all"] else "0"))
+        db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'all_currency', ?)", (user_id, all_currency))
         db.execute("DELETE FROM user_gift_filters WHERE user_id = ?", (user_id,))
         db.executemany("INSERT INTO user_gift_filters (user_id, gift_id, max_ton, max_stars, backdrop_id, pattern_id, currency) VALUES (?, ?, ?, ?, ?, ?, ?)",
                        ((user_id, gift_id, values["max_ton"], values["max_stars"], values["backdrop_id"], values["pattern_id"], values["currency"])
@@ -625,9 +651,17 @@ def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw
 
 
 def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set[int]) -> list[int]:
-    return [row[0] for row in db.execute("SELECT user_id FROM subscribers")
-            if (row[0] in all_on_users or gift_id in watched_ids(db, row[0]))
-            and matches_filter(gift, filter_for(db, gift_id, row[0]))]
+    result = []
+    for (user_id,) in db.execute("SELECT user_id FROM subscribers"):
+        watching_all = user_id in all_on_users
+        if not watching_all and gift_id not in watched_ids(db, user_id):
+            continue
+        criteria = filter_for(db, gift_id, user_id)
+        if watching_all:
+            criteria["currency"] = all_currency_for(db, user_id)
+        if matches_filter(gift, criteria):
+            result.append(user_id)
+    return result
 
 
 def filter_menu(db: sqlite3.Connection, gift, user_id: int, page: int):
@@ -689,13 +723,16 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
     timeout_streak: dict[int, int] = {}
     retry_after: dict[int, float] = {}
     last_catalog_refresh = time.monotonic()
+    last_status = 0.0
+    checked: set[int] = set()
+    new_lots = sent = timeouts = errors = 0
     while True:
         if time.monotonic() - last_catalog_refresh > 1800:
             try:
                 gifts[:] = await catalog(client)
                 await cache_gift_images(client, gifts)
                 last_catalog_refresh = time.monotonic()
-                LOG.info("Refreshed %d resale gift collections", len(gifts))
+                LOG.info("Каталог обновлён: %d коллекций", len(gifts))
             except Exception:
                 LOG.exception("Could not refresh gift catalog")
         all_on_users = {row[0] for row in db.execute(
@@ -703,7 +740,11 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
         selected = {row[0] for row in db.execute(
             "SELECT DISTINCT w.gift_id FROM user_watched w JOIN subscribers s ON s.user_id = w.user_id")}
         targets = [g for g in gifts if all_on_users or g.id in selected]
-        await deliver_pending(bot, db)
+        sent += await deliver_pending(bot, db)
+        if time.monotonic() - last_status >= 30:
+            LOG.info(status_line(db, len(gifts), len(targets), len(checked & {g.id for g in targets}),
+                                 new_lots, sent, timeouts, errors))
+            last_status = time.monotonic()
         if not targets:
             await asyncio.sleep(config.poll_seconds)
             continue
@@ -720,6 +761,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                     known = any(db.execute("SELECT 1 FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug)).fetchone() for gift in result.gifts)
                     new_slugs = {gift.slug for gift in result.gifts if was_seeded and not db.execute(
                         "SELECT 1 FROM listings WHERE gift_id = ? AND slug = ?", (base.id, gift.slug)).fetchone()}
+                    new_lots += len(new_slugs)
                     for gift in record_listings(db, base.id, result.gifts, seed_only=not was_seeded):
                         recipients = recipients_for(db, base.id, gift, all_on_users)
                         if not recipients and gift.slug not in new_slugs:
@@ -741,32 +783,41 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                     if not continue_resale_pages(was_seeded, known, offset):
                         break
                 else:
-                    LOG.warning("Hit five-page scan limit for gift %s", base.id)
+                    LOG.info("Подарок %s: просмотрены первые 5 страниц лотов", base.id)
                 if not was_seeded:
                     db.execute("INSERT OR IGNORE INTO seeded VALUES (?)", (base.id,))
                     db.commit()
+                checked.add(base.id)
                 timeout_streak.pop(base.id, None)
                 retry_after.pop(base.id, None)
             except FloodWaitError as exc:
-                LOG.warning("Telegram rate limit: sleeping %s seconds", exc.seconds)
+                errors += 1
+                LOG.warning("Telegram ограничил запросы: пауза %s секунд", exc.seconds)
                 await asyncio.sleep(exc.seconds + 1)
             except (TimedOutError, TimeoutError) as exc:
+                timeouts += 1
                 timeout_streak[base.id] = timeout_streak.get(base.id, 0) + 1
                 delay = min(300, 10 * 2 ** min(timeout_streak[base.id] - 1, 5))
                 retry_after[base.id] = time.monotonic() + delay
-                LOG.warning("Telegram resale request timed out for gift %s; retrying on next scan after %s seconds (%s)",
+                LOG.warning("Тайм-аут маркета для подарка %s; повтор через %s секунд (%s)",
                             base.id, delay, type(exc).__name__)
             except Exception:
+                errors += 1
                 LOG.exception("Scan failed for gift %s", base.id)
             await asyncio.sleep(config.poll_seconds)
+            if time.monotonic() - last_status >= 30:
+                LOG.info(status_line(db, len(gifts), len(targets), len(checked & {g.id for g in targets}),
+                                     new_lots, sent, timeouts, errors))
+                last_status = time.monotonic()
         try:
             await asyncio.to_thread(publish_recent_feed, recent_feed_payload(db))
         except Exception:
             LOG.exception("Could not publish recent listings feed")
 
 
-async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> None:
+async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> int:
     rows = db.execute("SELECT user_id, gift_id, slug, text FROM pending_alerts ORDER BY rowid LIMIT 50").fetchall()
+    sent = 0
     for user_id, gift_id, slug, message in rows:
         try:
             await bot.send_message(user_id, message, parse_mode="html", link_preview=True)
@@ -778,13 +829,15 @@ async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection) -> None:
         except FloodWaitError as exc:
             LOG.warning("Telegram alert rate limit: sleeping %s seconds", exc.seconds)
             await asyncio.sleep(exc.seconds + 1)
-            return
+            return sent
         except Exception:
             LOG.exception("Could not send alert to %s for %s; will retry", user_id, slug)
-            return
+            return sent
         else:
             db.execute("DELETE FROM pending_alerts WHERE user_id = ? AND gift_id = ? AND slug = ?", (user_id, gift_id, slug))
             db.commit()
+            sent += 1
+    return sent
 
 
 async def main() -> None:
@@ -807,7 +860,7 @@ async def main() -> None:
     save_setting(db, "owner_id", str(config.owner_id))
     await bot.start(bot_token=config.bot_token)
     gifts = await catalog(user)
-    LOG.info("Loaded %d resale gift collections", len(gifts))
+    LOG.info("Бот запущен. В каталоге %d коллекций подарков", len(gifts))
     await cache_gift_images(user, gifts)
     loop = asyncio.get_running_loop()
     options_cache = {}
@@ -838,7 +891,7 @@ async def main() -> None:
             await asyncio.to_thread(set_menu_button, config.bot_token, None, None)
         except Exception:
             LOG.exception("Could not reset Telegram menu button; chat controls still work")
-        LOG.info("Static Mini App configured: %s", miniapp_url)
+        LOG.info("Мини-апп настроен: %s", miniapp_url)
     else:
         try:
             tunnel, miniapp_url = await asyncio.to_thread(start_tunnel)
@@ -972,6 +1025,12 @@ async def main() -> None:
             save_setting(db, "dashboard_view", "catalog", user_id=user_id)
         elif data == "all":
             save_setting(db, "all", "0" if setting(db, "all", user_id=user_id) == "1" else "1", user_id=user_id)
+        elif data.startswith("all_currency:"):
+            currency = data.split(":", 1)[1]
+            if currency not in ("all", "ton", "stars"):
+                await event.answer("Неверная валюта")
+                return
+            save_setting(db, "all_currency", currency, user_id=user_id)
         elif data.startswith("gift:"):
             try:
                 _, gift_id, page_text = data.split(":")
@@ -1145,7 +1204,8 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+    logging.getLogger("telethon").setLevel(logging.ERROR)
     try:
         with single_instance():
             asyncio.run(main())

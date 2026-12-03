@@ -12,7 +12,7 @@ GIFTS = [
     {"id": "3", "name": "Eternal Rose", "count": 56, "image": "demo/eternalrose.webp"},
     {"id": "4", "name": "Durov's Cap", "count": 134, "image": "demo/durovscap.webp"},
 ]
-state = {"all": False, "selected": ["1"], "listings": 529, "filters": {}, "gifts": GIFTS}
+state = {"all": False, "all_currency": "all", "selected": ["1"], "listings": 529, "filters": {}, "gifts": GIFTS}
 
 
 class PreviewHandler(BaseHTTPRequestHandler):
@@ -74,6 +74,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 return
             if data.get("mode") == "all" and type(data.get("enabled")) is bool:
                 state["all"] = data["enabled"]
+            elif data.get("mode") == "all_currency" and data.get("currency") in ("all", "ton", "stars"):
+                state["all_currency"] = data["currency"]
             elif data.get("mode") == "gift" and type(data.get("enabled")) is bool:
                 gift_id = str(data["id"])
                 if gift_id not in {gift["id"] for gift in GIFTS}:

@@ -6,6 +6,7 @@ let staticCatalog = null;
 let staticState = null;
 const previewState = {
   all: false,
+  all_currency: "all",
   selected: ["1"],
   listings: 529,
   filters: {},
@@ -19,6 +20,7 @@ const previewState = {
 const list = document.getElementById("gift-list");
 const search = document.getElementById("search");
 const all = document.getElementById("watch-all");
+const globalCurrency = document.getElementById("global-currency");
 const notice = document.getElementById("notice");
 const sort = document.getElementById("sort");
 const panel = document.getElementById("filter-panel");
@@ -98,6 +100,7 @@ async function api(path, body) {
     }
     if (path === "/api/watch") {
       if (body.mode === "all") staticState.all = body.enabled;
+      if (body.mode === "all_currency") staticState.all_currency = body.currency;
       if (body.mode === "gift") {
         staticState.all = false;
         const selected = new Set(staticState.selected.map(String));
@@ -129,6 +132,7 @@ async function api(path, body) {
     }
     if (path === "/api/watch") {
       if (body.mode === "all") previewState.all = body.enabled;
+      if (body.mode === "all_currency") previewState.all_currency = body.currency;
       if (body.mode === "gift") {
         previewState.all = false;
         const selected = new Set(previewState.selected);
@@ -162,6 +166,9 @@ function render() {
     : selected.size ? `Выбрано ${selected.size} из ${state.gifts.length}` : "Пока ничего не выбрано";
   all.checked = state.all;
   all.disabled = busy;
+  const allCurrency = ["all", "ton", "stars"].includes(state.all_currency) ? state.all_currency : "all";
+  globalCurrency.querySelector(`input[value="${allCurrency}"]`).checked = true;
+  globalCurrency.querySelectorAll("input").forEach(input => { input.disabled = busy; });
   const query = search.value.trim().toLocaleLowerCase("ru");
   const gifts = state.gifts.filter(g => g.name.toLocaleLowerCase("ru").includes(query));
   if (sort.value === "count-desc") gifts.sort((a, b) => b.count - a.count);
@@ -548,6 +555,9 @@ async function change(body) {
 }
 
 all.addEventListener("change", () => change({ mode: "all", enabled: all.checked }));
+globalCurrency.addEventListener("change", event => {
+  if (event.target.name === "all-currency") change({ mode: "all_currency", currency: event.target.value });
+});
 openCatalogButton.addEventListener("click", () => setCatalogOpen(!catalogOpen));
 document.getElementById("close-catalog").addEventListener("click", () => setCatalogOpen(false));
 search.addEventListener("input", () => { closeFilters(); render(); });
@@ -567,7 +577,7 @@ document.getElementById("static-apply").addEventListener("click", () => {
   const filters = Object.fromEntries(Object.entries(staticState.filters).filter(([, values]) =>
     values && (values.max_ton || values.max_stars || values.backdrop_id || values.pattern_id ||
       (values.currency && values.currency !== "all"))));
-  const payload = JSON.stringify({ v: 1, all: staticState.all,
+  const payload = JSON.stringify({ v: 1, all: staticState.all, all_currency: staticState.all_currency || "all",
     selected: staticState.selected.map(Number), filters });
   if (new TextEncoder().encode(payload).length > 4096) {
     showNotice("Слишком много фильтров для одной отправки. Уменьши их число и попробуй снова.");
@@ -631,7 +641,8 @@ if (isStaticSite) {
       const encoded = new URLSearchParams(location.search).get("state") || "";
       if (encoded) saved = JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")));
     } catch (_) { /* Opened without a state snapshot */ }
-    staticState = { all: !!saved.all, selected: Array.isArray(saved.selected) ? saved.selected.map(String) : [],
+    staticState = { all: !!saved.all, all_currency: ["all", "ton", "stars"].includes(saved.all_currency) ? saved.all_currency : "all",
+      selected: Array.isArray(saved.selected) ? saved.selected.map(String) : [],
       filters: saved.filters && typeof saved.filters === "object" ? saved.filters : {},
       gifts: catalog.gifts || [], listings: 0 };
     showNotice(webapp ? "Выбирай подарки и фильтры, затем нажми «Применить в боте»." :
@@ -654,6 +665,7 @@ if (isStaticSite) {
   showNotice("Открой мини‑апп через кнопку «Маркет» в чате со своим Telegram‑ботом.");
   list.innerHTML = '<p class="empty">Данные доступны только владельцу бота</p>';
   all.disabled = true;
+  globalCurrency.querySelectorAll("input").forEach(input => { input.disabled = true; });
 } else {
   refresh().catch(error => {
     document.getElementById("live").classList.add("offline");
