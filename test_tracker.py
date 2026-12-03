@@ -246,6 +246,14 @@ class TrackerTests(unittest.TestCase):
         save_filter(self.db, 42, 1, {"currency": "stars"})
         self.assertEqual(filter_for(self.db, 1, 42)["currency"], "stars")
 
+    def test_alert_shows_only_chosen_currency_for_dual_price(self):
+        candidate = gift()
+        candidate.resell_amount.append(types.StarsAmount(125, 0))
+        self.assertIn("125 Stars", alert_text(candidate, [], [], "stars"))
+        self.assertNotIn("TON", alert_text(candidate, [], [], "stars"))
+        self.assertIn("1 TON", alert_text(candidate, [], [], "ton"))
+        self.assertNotIn("Stars", alert_text(candidate, [], [], "ton"))
+
     def test_recent_feed_records_only_public_seller_username(self):
         candidate = gift("Test-2")
         public = SimpleNamespace(id=42, username="seller", first_name="Seller", last_name="")
@@ -371,6 +379,24 @@ class SellerDetailsTests(unittest.IsolatedAsyncioTestCase):
 
         detailed_gift, users, chats = await seller_details(FakeClient(), gift(), [], [])
         self.assertIn("https://t.me/resolved", alert_text(detailed_gift, users, chats))
+
+    async def test_wallet_host_is_shown_as_host_not_owner(self):
+        candidate = gift()
+        candidate.owner_id = None
+        candidate.owner_address = "UQwallet"
+        candidate.host_id = types.PeerUser(77)
+
+        class FakeClient:
+            async def __call__(self, request):
+                return SimpleNamespace(gift=candidate, users=[], chats=[])
+
+            async def get_entity(self, peer):
+                return SimpleNamespace(id=77, username="hosted_profile")
+
+        detailed, users, chats = await seller_details(FakeClient(), candidate, [], [])
+        text = alert_text(detailed, users, chats)
+        self.assertIn("Владелец: UQwallet", text)
+        self.assertIn("Профиль с подарком: <a href=\"https://t.me/hosted_profile\">", text)
 
 
 if __name__ == "__main__":

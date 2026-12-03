@@ -365,13 +365,13 @@ async def cache_pattern_image(client: TelegramClient, pattern_id: int, document)
     return None
 
 
-def format_prices(amounts: list) -> str:
+def format_prices(amounts: list, currency: str = "all") -> str:
     prices = []
     for amount in amounts or []:
-        if isinstance(amount, types.StarsTonAmount):
+        if isinstance(amount, types.StarsTonAmount) and currency in ("all", "ton"):
             value = Decimal(amount.amount) / Decimal(1_000_000_000)
             prices.append(f"{decimal_text(value)} TON")
-        elif isinstance(amount, types.StarsAmount):
+        elif isinstance(amount, types.StarsAmount) and currency in ("all", "stars"):
             value = Decimal(amount.amount) + Decimal(amount.nanos) / Decimal(1_000_000_000)
             prices.append(f"{decimal_text(value)} Stars")
     return " / ".join(prices) or "не указана"
@@ -412,14 +412,30 @@ def seller_label(gift, users: list, chats: list) -> str:
     return "скрыт"
 
 
-def alert_text(gift, users: list, chats: list) -> str:
+def host_profile_label(gift, users: list, chats: list) -> str | None:
+    host = getattr(gift, "host_id", None)
+    if not isinstance(host, (types.PeerUser, types.PeerChannel)):
+        return None
+    entities = users if isinstance(host, types.PeerUser) else chats
+    host_id = host.user_id if isinstance(host, types.PeerUser) else host.channel_id
+    hosted = next((entity for entity in entities if entity.id == host_id), None)
+    username = public_username(hosted)
+    if username:
+        safe = html.escape(username)
+        return f'<a href="https://t.me/{safe}">@{safe}</a>'
+    return None
+
+
+def alert_text(gift, users: list, chats: list, currency: str = "all") -> str:
     title = html.escape(gift.title)
     slug = html.escape(gift.slug, quote=True)
     url = f"https://t.me/nft/{slug}"
     lines = [f"🎁 <b>{title} #{gift.num}</b> · на продаже",
              f"🔗 Объявление: {url}",
              f"👤 Владелец: {seller_label(gift, users, chats)}",
-             f"💰 Цена: {html.escape(format_prices(gift.resell_amount))}"]
+             f"💰 Цена: {html.escape(format_prices(gift.resell_amount, currency))}"]
+    if getattr(gift, "owner_address", None) and (host := host_profile_label(gift, users, chats)):
+        lines.append(f"📍 Профиль с подарком: {host}")
     attributes = getattr(gift, "attributes", None) or []
     traits = [("Модель", types.StarGiftAttributeModel),
               ("Фон", types.StarGiftAttributeBackdrop),
@@ -506,6 +522,12 @@ async def seller_details(client: TelegramClient, gift, users: list, chats: list)
                 chats.insert(0, entity)
         except Exception:
             LOG.debug("Could not resolve owner peer for %s", gift.slug, exc_info=True)
+    if getattr(gift, "owner_address", None) and isinstance(getattr(gift, "host_id", None), (types.PeerUser, types.PeerChannel)):
+        try:
+            entity = await client.get_entity(gift.host_id)
+            (users if isinstance(gift.host_id, types.PeerUser) else chats).insert(0, entity)
+        except Exception:
+            LOG.debug("Could not resolve host peer for %s", gift.slug, exc_info=True)
     return gift, users, chats
 
 
@@ -730,6 +752,12 @@ def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set
     return result
 
 
+def recipient_currency(db: sqlite3.Connection, user_id: int, gift_id: int, all_on_users: set[int]) -> str:
+    if user_id in all_on_users:
+        return all_currency_for(db, user_id)
+    return filter_for(db, gift_id, user_id)["currency"]
+
+
 def filter_menu(db: sqlite3.Connection, gift, user_id: int, page: int):
     criteria = filter_for(db, gift.id, user_id)
     currency_label = {"all": "TON и Stars", "ton": "только TON", "stars": "только Stars"}[criteria["currency"]]
@@ -850,9 +878,11 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                             if gift.slug in new_slugs:
                                 record_recent_listing(db, base.id, detailed_gift, users, chats)
                             if recipients:
-                                message = alert_text(detailed_gift, users, chats)
                                 db.executemany("INSERT OR REPLACE INTO pending_alerts VALUES (?, ?, ?, ?)",
-                                               ((user_id, base.id, gift.slug, message) for user_id in recipients))
+                                               ((user_id, base.id, gift.slug,
+                                                 alert_text(detailed_gift, users, chats,
+                                                            recipient_currency(db, user_id, base.id, all_on_users)))
+                                                for user_id in recipients))
                                 db.commit()
                                 sent += await deliver_pending(bot, db, target=(base.id, gift.slug))
                         except Exception:
@@ -1266,10 +1296,13 @@ async def main() -> None:
 
     @bot.on(events.Raw)
     async def webapp_data(update):
-        if not isinstance(update, types.UpdateNewMessage) or not isinstance(update.message, types.MessageService):
+        message = getattr(update, "message", None)
+        if not isinstance(message, types.MessageService):
             return
-        message = update.message
-        if message.out or not isinstance(message.from_id, types.PeerUser) or not isinstance(message.action, types.MessageActionWebViewDataSentMe):
+        if not isinstance(message.action, types.MessageActionWebViewDataSentMe):
+            return
+        if not isinstance(message.from_id, types.PeerUser):
+            LOG.warning("Данные мини-аппа пришли без отправителя: %s", type(update).__name__)
             return
         user_id = message.from_id.user_id
         if not db.execute("SELECT 1 FROM subscribers WHERE user_id = ?", (user_id,)).fetchone():
