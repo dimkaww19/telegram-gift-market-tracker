@@ -5,10 +5,13 @@ const isStaticSite = Boolean(window.MARKET_STATIC);
 let staticCatalog = null;
 let staticState = null;
 let staticAppliedScanning = true;
+let settingsDirty = false;
+let remoteSettingsLoaded = false;
 const previewState = {
   all: false,
   scanning: true,
   all_currency: "all",
+  all_min_ton: "",
   all_max_ton: "",
   all_max_stars: "",
   selected: ["1"],
@@ -25,6 +28,7 @@ const list = document.getElementById("gift-list");
 const search = document.getElementById("search");
 const all = document.getElementById("watch-all");
 const globalCurrency = document.getElementById("global-currency");
+const globalMinTon = document.getElementById("all-min-ton");
 const globalMaxTon = document.getElementById("all-max-ton");
 const globalMaxStars = document.getElementById("all-max-stars");
 const notice = document.getElementById("notice");
@@ -106,15 +110,20 @@ function showNotice(message) {
 }
 
 function readGlobalLimits() {
+  const minTon = globalMinTon.value.trim();
   const ton = globalMaxTon.value.trim();
   const stars = globalMaxStars.value.trim();
+  if (minTon && (!/^\d+(?:\.\d{1,9})?$/.test(minTon) || Number(minTon) < 7 || !Number.isFinite(Number(minTon)))) {
+    throw new Error("Цена от TON должна быть не меньше 7.");
+  }
+  if (minTon && ton && Number(minTon) > Number(ton)) throw new Error("Цена от TON не может быть выше цены до TON.");
   if (ton && (!/^\d+(?:\.\d{1,9})?$/.test(ton) || Number(ton) < 7 || !Number.isFinite(Number(ton)))) {
     throw new Error("Цена до TON должна быть не меньше 7.");
   }
   if (stars && (!/^\d+$/.test(stars) || Number(stars) < 125 || !Number.isSafeInteger(Number(stars)))) {
     throw new Error("Цена до Stars должна быть целым числом не меньше 125.");
   }
-  return { max_ton: ton, max_stars: stars };
+  return { min_ton: minTon, max_ton: ton, max_stars: stars };
 }
 
 async function api(path, body) {
@@ -124,10 +133,12 @@ async function api(path, body) {
       return staticCatalog.attributes[id] || { backdrops: [], patterns: [] };
     }
     if (path === "/api/watch") {
+      settingsDirty = true;
       if (body.mode === "all") staticState.all = body.enabled;
       if (body.mode === "scanning") staticState.scanning = body.enabled;
       if (body.mode === "all_currency") staticState.all_currency = body.currency;
       if (body.mode === "all_limits") {
+        staticState.all_min_ton = body.min_ton;
         staticState.all_max_ton = body.max_ton;
         staticState.all_max_stars = body.max_stars;
       }
@@ -141,6 +152,7 @@ async function api(path, body) {
       return { ok: true };
     }
     if (path === "/api/filter") {
+      settingsDirty = true;
       staticState.filters[String(body.id)] = { max_ton: body.max_ton, max_stars: body.max_stars,
         backdrop_id: body.backdrop_id, pattern_id: body.pattern_id, currency: body.currency };
       return { ok: true };
@@ -165,6 +177,7 @@ async function api(path, body) {
       if (body.mode === "scanning") previewState.scanning = body.enabled;
       if (body.mode === "all_currency") previewState.all_currency = body.currency;
       if (body.mode === "all_limits") {
+        previewState.all_min_ton = body.min_ton;
         previewState.all_max_ton = body.max_ton;
         previewState.all_max_stars = body.max_stars;
       }
@@ -210,8 +223,10 @@ function render() {
   const allCurrency = ["all", "ton", "stars"].includes(state.all_currency) ? state.all_currency : "all";
   globalCurrency.querySelector(`input[value="${allCurrency}"]`).checked = true;
   globalCurrency.querySelectorAll("input").forEach(input => { input.disabled = busy; });
+  globalMinTon.value = state.all_min_ton || "";
   globalMaxTon.value = state.all_max_ton || "";
   globalMaxStars.value = state.all_max_stars || "";
+  globalMinTon.disabled = busy || allCurrency === "stars";
   globalMaxTon.disabled = busy || allCurrency === "stars";
   globalMaxStars.disabled = busy || allCurrency === "ton";
   const query = search.value.trim().toLocaleLowerCase("ru");
@@ -502,6 +517,22 @@ let lastItemsSignature = "";
 let latestRecentFeed = null;
 let lastRecentSource = "issue";
 
+async function loadRemoteSettings() {
+  if (!isStaticSite || !initData || !liveUrl || !staticState || settingsDirty || remoteSettingsLoaded) return;
+  try {
+    const response = await fetch(new URL("/api/settings", liveUrl), {
+      headers: { Authorization: `tma ${initData}` }, cache: "no-store"
+    });
+    if (!response.ok) return;
+    const saved = await response.json();
+    if (settingsDirty) return;
+    staticAppliedScanning = saved.scanning !== false;
+    staticState = { ...saved, gifts: staticCatalog.gifts || [], listings: staticState.listings };
+    remoteSettingsLoaded = true;
+    await refresh();
+  } catch (_) { /* Keyboard launches may lack signed initData */ }
+}
+
 function safeLiveUrl(value) {
   try {
     const url = new URL(value);
@@ -620,6 +651,7 @@ async function loadRecent(force = false) {
     const issue = await response.json();
     const issueFeed = JSON.parse(issue.body || "{}");
     liveUrl = safeLiveUrl(issueFeed.live_url);
+    loadRemoteSettings();
     const issueTime = Date.parse(issueFeed.published_at || issueFeed.updated_at || "");
     const currentTime = Date.parse(latestRecentFeed?.published_at || latestRecentFeed?.updated_at || "");
     if (Date.now() - lastLiveSuccess > 15000 && !(issueTime < currentTime)) {
@@ -717,6 +749,7 @@ async function saveGlobalLimits() {
   try {
     const limits = readGlobalLimits();
     await api("/api/watch", { mode: "all_limits", ...limits });
+    state.all_min_ton = limits.min_ton;
     state.all_max_ton = limits.max_ton;
     state.all_max_stars = limits.max_stars;
     showNotice(isStaticSite ? "Предел цены готов. Нажми «Применить в боте», чтобы сохранить его." : "Предел цены сохранён.");
@@ -724,8 +757,12 @@ async function saveGlobalLimits() {
     showNotice(error.message);
   }
 }
+globalMinTon.addEventListener("change", saveGlobalLimits);
 globalMaxTon.addEventListener("change", saveGlobalLimits);
 globalMaxStars.addEventListener("change", saveGlobalLimits);
+for (const input of [globalMinTon, globalMaxTon, globalMaxStars]) {
+  input.addEventListener("input", () => { if (isStaticSite) settingsDirty = true; });
+}
 openCatalogButton.addEventListener("click", () => setCatalogOpen(!catalogOpen));
 document.getElementById("close-catalog").addEventListener("click", () => setCatalogOpen(false));
 search.addEventListener("input", () => { closeFilters(); render(); });
@@ -736,14 +773,15 @@ document.getElementById("filter-save").addEventListener("click", () => saveFilte
 document.getElementById("filter-clear").addEventListener("click", () => saveFilters(true));
 document.getElementById("backdrop-picker").addEventListener("click", () => openPicker("backdrop"));
 document.getElementById("pattern-picker").addEventListener("click", () => openPicker("pattern"));
-document.getElementById("static-apply").addEventListener("click", () => {
+document.getElementById("static-apply").addEventListener("click", async () => {
   if (!isStaticSite) return;
-  if (!webapp?.sendData || !new URLSearchParams(location.search).has("state")) {
+  if (!initData && (!webapp?.sendData || !new URLSearchParams(location.search).has("state"))) {
     showNotice("Открой мини‑апп через кнопку в чате с ботом, чтобы применить настройки.");
     return;
   }
   try {
     const limits = readGlobalLimits();
+    staticState.all_min_ton = limits.min_ton;
     staticState.all_max_ton = limits.max_ton;
     staticState.all_max_stars = limits.max_stars;
   } catch (error) {
@@ -755,13 +793,41 @@ document.getElementById("static-apply").addEventListener("click", () => {
       (values.currency && values.currency !== "all"))));
   const payload = JSON.stringify({ v: 1, all: staticState.all, scanning: staticState.scanning !== false,
     all_currency: staticState.all_currency || "all",
+    all_min_ton: staticState.all_min_ton || "",
     all_max_ton: staticState.all_max_ton || "", all_max_stars: staticState.all_max_stars || "",
     selected: staticState.selected.map(String), filters });
   if (new TextEncoder().encode(payload).length > 4096) {
     showNotice("Слишком много фильтров для одной отправки. Уменьши их число и попробуй снова.");
     return;
   }
-  showNotice("Отправляем настройки боту…");
+  if (initData && liveUrl) {
+    showNotice("Сохраняем настройки в боте…");
+    try {
+      const response = await fetch(new URL("/api/apply", liveUrl), {
+        method: "POST", headers: { Authorization: `tma ${initData}`, "Content-Type": "application/json" },
+        body: payload, cache: "no-store"
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Не удалось сохранить настройки");
+      staticAppliedScanning = result.scanning !== false;
+      settingsDirty = false;
+      remoteSettingsLoaded = true;
+      staticState = { ...result, gifts: staticCatalog.gifts || [], listings: staticState.listings };
+      await refresh();
+      showNotice("✅ Настройки сохранены в боте.");
+      return;
+    } catch (error) {
+      if (!webapp?.sendData || !new URLSearchParams(location.search).has("state")) {
+        showNotice(`Не удалось сохранить настройки: ${error.message}`);
+        return;
+      }
+    }
+  }
+  if (!webapp?.sendData || !new URLSearchParams(location.search).has("state")) {
+    showNotice("Нет связи с ботом. Попробуй снова позже.");
+    return;
+  }
+  showNotice("Отправляем настройки боту. Дождись подтверждения в чате…");
   try { webapp.sendData(payload); }
   catch (error) { showNotice(`Не удалось отправить настройки: ${error.message}`); }
 });
@@ -824,12 +890,14 @@ if (isStaticSite) {
     staticAppliedScanning = saved.scanning !== false;
     staticState = { all: !!saved.all, scanning: staticAppliedScanning,
       all_currency: ["all", "ton", "stars"].includes(saved.all_currency) ? saved.all_currency : "all",
+      all_min_ton: String(saved.all_min_ton || ""),
       all_max_ton: String(saved.all_max_ton || ""), all_max_stars: String(saved.all_max_stars || ""),
       selected: Array.isArray(saved.selected) ? saved.selected.map(String) : [],
       filters: saved.filters && typeof saved.filters === "object" ? saved.filters : {},
       gifts: catalog.gifts || [], listings: 0 };
     showNotice(webapp ? "Выбирай подарки и фильтры, затем нажми «Применить в боте»." :
       "Это просмотр сайта. Чтобы сохранить настройки, открой мини‑апп кнопкой в чате с ботом.");
+    loadRemoteSettings();
     return refresh();
   }).catch(error => showNotice(error.message));
 } else if (isLocalPreview) {

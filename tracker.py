@@ -178,7 +178,8 @@ def save_scanning(db: sqlite3.Connection, user_id: int, enabled: bool) -> None:
 
 def normalize_all_limits(data: dict) -> dict[str, str]:
     result = {}
-    for key, minimum in (("all_max_ton", Decimal("7")), ("all_max_stars", Decimal("125"))):
+    for key, minimum in (("all_min_ton", Decimal("7")), ("all_max_ton", Decimal("7")),
+                         ("all_max_stars", Decimal("125"))):
         value = str(data.get(key) or "").strip().replace(",", ".")
         if not value:
             result[key] = ""
@@ -193,12 +194,14 @@ def normalize_all_limits(data: dict) -> dict[str, str]:
         if key == "all_max_stars" and number != number.to_integral_value():
             raise ValueError("Предел в Stars должен быть целым числом")
         result[key] = decimal_text(number)
+    if result["all_min_ton"] and result["all_max_ton"] and Decimal(result["all_min_ton"]) > Decimal(result["all_max_ton"]):
+        raise ValueError("Цена от TON не может быть выше цены до TON")
     return result
 
 
 def all_limits_for(db: sqlite3.Connection, user_id: int) -> dict[str, str]:
     return {key: setting(db, key, "", user_id=user_id)
-            for key in ("all_max_ton", "all_max_stars")}
+            for key in ("all_min_ton", "all_max_ton", "all_max_stars")}
 
 
 def save_all_limits(db: sqlite3.Connection, user_id: int, data: dict) -> None:
@@ -290,9 +293,14 @@ def matches_filter(gift, criteria: dict) -> bool:
     allowed = ("max_ton",) if currency == "ton" else (("max_stars",) if currency == "stars" else tuple(limits))
     if currency != "all" and not any(limits[key] for key in allowed):
         return False
-    requested = [key for key in allowed if criteria.get(key)]
-    if requested and not any(any(price <= Decimal(criteria[key]) for price in limits[key]) for key in requested):
-        return False
+    requested = [key for key in allowed if criteria.get(key) or (key == "max_ton" and criteria.get("min_ton"))]
+    if requested:
+        def within_price(key, price):
+            if key == "max_ton" and criteria.get("min_ton") and price < Decimal(criteria["min_ton"]):
+                return False
+            return not criteria.get(key) or price <= Decimal(criteria[key])
+        if not any(any(within_price(key, price) for price in limits[key]) for key in requested):
+            return False
     attrs = getattr(gift, "attributes", None) or []
     if criteria.get("backdrop_id") and not any(isinstance(attr, types.StarGiftAttributeBackdrop) and
                                                attr.backdrop_id == int(criteria["backdrop_id"]) for attr in attrs):
@@ -635,7 +643,8 @@ def welcome_menu(db: sqlite3.Connection, user_id: int, site_url: str | None = No
     if all_on:
         currency = {"all": "TON и Stars", "ton": "только TON", "stars": "только Stars"}[all_currency_for(db, user_id)]
         limits = all_limits_for(db, user_id)
-        following += f", {currency}, до {limits['all_max_ton'] or '∞'} TON / {limits['all_max_stars'] or '∞'} Stars"
+        following += (f", {currency}, TON от {limits['all_min_ton'] or '0'} до {limits['all_max_ton'] or '∞'}, "
+                      f"Stars до {limits['all_max_stars'] or '∞'}")
     scanning = scanning_for(db, user_id)
     buttons = [[Button.inline("⏸ Остановить поиск" if scanning else "▶ Начать поиск", b"scan")],
                [Button.inline("🎁 Посмотреть подарки", b"catalog")],
@@ -696,14 +705,18 @@ def menu(db: sqlite3.Connection, gifts: list, page: int = 0, user_id: int | None
     return f"{heading}\nОтслеживание: {mode}. Нажми на подарок, чтобы выбрать его; ⚙ — цена, фон и узор.{empty}", buttons
 
 
-def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url: str) -> str:
-    state = {"all": setting(db, "all", user_id=user_id) == "1",
+def webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int) -> dict:
+    return {"all": setting(db, "all", user_id=user_id) == "1",
              "scanning": scanning_for(db, user_id),
              "all_currency": all_currency_for(db, user_id),
              **all_limits_for(db, user_id),
              "selected": [str(gift_id) for gift_id in sorted(watched_ids(db, user_id))],
              "filters": {str(g.id): filter_for(db, g.id, user_id) for g in gifts
                          if filter_is_active(filter_for(db, g.id, user_id))}}
+
+
+def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url: str) -> str:
+    state = webapp_settings(db, gifts, user_id)
     encoded = base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode().rstrip("=")
     return f"{site_url}/?state={encoded}"
 
@@ -765,13 +778,15 @@ def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set
         if not watching_all and gift_id not in watched_ids(db, user_id):
             continue
         criteria = filter_for(db, gift_id, user_id)
-        if watching_all:
-            criteria["currency"] = all_currency_for(db, user_id)
-            limits = all_limits_for(db, user_id)
-            for global_key, gift_key in (("all_max_ton", "max_ton"), ("all_max_stars", "max_stars")):
-                if limit := limits[global_key]:
-                    current = criteria.get(gift_key)
-                    criteria[gift_key] = decimal_text(min(Decimal(limit), Decimal(current))) if current else limit
+        global_currency = all_currency_for(db, user_id)
+        if watching_all or criteria["currency"] == "all":
+            criteria["currency"] = global_currency
+        limits = all_limits_for(db, user_id)
+        criteria["min_ton"] = limits["all_min_ton"]
+        for global_key, gift_key in (("all_max_ton", "max_ton"), ("all_max_stars", "max_stars")):
+            if limit := limits[global_key]:
+                current = criteria.get(gift_key)
+                criteria[gift_key] = decimal_text(min(Decimal(limit), Decimal(current))) if current else limit
         if matches_filter(gift, criteria):
             result.append(user_id)
     return result
@@ -780,7 +795,8 @@ def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set
 def recipient_currency(db: sqlite3.Connection, user_id: int, gift_id: int, all_on_users: set[int]) -> str:
     if user_id in all_on_users:
         return all_currency_for(db, user_id)
-    return filter_for(db, gift_id, user_id)["currency"]
+    currency = filter_for(db, gift_id, user_id)["currency"]
+    return all_currency_for(db, user_id) if currency == "all" else currency
 
 
 def filter_menu(db: sqlite3.Connection, gift, user_id: int, page: int):
@@ -1060,7 +1076,7 @@ async def main() -> None:
             LOG.exception("Could not reset Telegram menu button; chat controls still work")
         LOG.info("Мини-апп настроен: %s", miniapp_url)
         try:
-            feed_server = start_feed_server()
+            feed_server = start_feed_server(config.bot_token, gifts)
             feed_tunnel, candidate_url = await asyncio.to_thread(start_tunnel, 8767, 45)
             if not await asyncio.to_thread(wait_for_tunnel, feed_tunnel, candidate_url + "/api/recent", 60):
                 raise RuntimeError("Прямая лента не отвечает через HTTPS")
@@ -1372,10 +1388,11 @@ async def main() -> None:
             return
         if not isinstance(message.action, types.MessageActionWebViewDataSentMe):
             return
-        if not isinstance(message.from_id, types.PeerUser):
+        peer = message.from_id if isinstance(message.from_id, types.PeerUser) else message.peer_id
+        if not isinstance(peer, types.PeerUser):
             LOG.warning("Данные мини-аппа пришли без отправителя: %s", type(update).__name__)
             return
-        user_id = message.from_id.user_id
+        user_id = peer.user_id
         if not db.execute("SELECT 1 FROM subscribers WHERE user_id = ?", (user_id,)).fetchone():
             return
         try:
@@ -1407,6 +1424,7 @@ async def main() -> None:
                 pass
             except Exception:
                 LOG.exception("Could not update dashboard after Mini App save for %s", user_id)
+                await bot.send_message(user_id, "✅ Настройки мини-аппа сохранены.")
         else:
             await bot.send_message(user_id, "✅ Настройки мини-аппа сохранены.")
 

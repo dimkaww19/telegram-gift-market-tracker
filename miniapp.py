@@ -237,26 +237,86 @@ def start_server(bot_token: str, owner_id: int, gifts: list, port: int = 8765, l
     return server
 
 
-def start_feed_server(port: int = 8767):
-    """Expose only the already-public recent feed through an optional tunnel."""
+def start_feed_server(bot_token: str, gifts: list, port: int = 8767):
+    """Expose the public feed and signed per-user settings through a tunnel."""
     class FeedHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             LOG.debug(fmt, *args)
 
-        def do_GET(self):
-            if urllib.parse.urlsplit(self.path).path != "/api/recent":
-                self.send_error(404)
-                return
-            with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
-                body = json.dumps(recent_feed_payload(db), ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
+        def send_json(self, status, data):
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Access-Control-Allow-Origin", "https://dimkaww19.github.io")
+            self.send_header("Vary", "Origin")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
+
+        def authorized_user_id(self):
+            header = self.headers.get("Authorization", "")
+            user_id = telegram_user_id(header[4:], bot_token) if header.startswith("tma ") else None
+            if not isinstance(user_id, int) or isinstance(user_id, bool):
+                return None
+            with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                found = db.execute("SELECT 1 FROM subscribers WHERE user_id = ?", (user_id,)).fetchone()
+            return user_id if found else None
+
+        def do_OPTIONS(self):
+            if urllib.parse.urlsplit(self.path).path not in ("/api/settings", "/api/apply"):
+                self.send_error(404)
+                return
+            if self.headers.get("Origin") != "https://dimkaww19.github.io":
+                self.send_error(403)
+                return
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "https://dimkaww19.github.io")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Vary", "Origin")
+            self.end_headers()
+
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/settings":
+                user_id = self.authorized_user_id()
+                if user_id is None:
+                    self.send_json(403, {"error": "Нет доступа"})
+                    return
+                with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                    from tracker import webapp_settings
+                    self.send_json(200, webapp_settings(db, gifts, user_id))
+                return
+            if path != "/api/recent":
+                self.send_error(404)
+                return
+            with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                self.send_json(200, recent_feed_payload(db))
+
+        def do_POST(self):
+            if urllib.parse.urlsplit(self.path).path != "/api/apply":
+                self.send_error(404)
+                return
+            user_id = self.authorized_user_id()
+            if user_id is None:
+                self.send_json(403, {"error": "Нет доступа"})
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json" or not 1 <= size <= 4096:
+                    raise ValueError("Неверный запрос")
+                raw = self.rfile.read(size).decode("utf-8")
+                from tracker import apply_webapp_settings, webapp_settings
+                with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                    apply_webapp_settings(db, gifts, user_id, raw)
+                    result = webapp_settings(db, gifts, user_id)
+            except (ValueError, KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self.send_json(400, {"error": str(exc)})
+                return
+            self.send_json(200, result)
 
     server = ThreadingHTTPServer(("127.0.0.1", port), FeedHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

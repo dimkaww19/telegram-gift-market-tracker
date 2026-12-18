@@ -105,7 +105,9 @@ class MiniAppTests(unittest.TestCase):
             try:
                 with closing(sqlite3.connect(miniapp.DB_PATH)) as db:
                     init_db(db)
-                server = miniapp.start_feed_server(port=0)
+                    register_subscriber(db, 42)
+                gifts = [SimpleNamespace(id=123, title="Big Year", availability_resale=8)]
+                server = miniapp.start_feed_server("test-token", gifts, port=0)
                 try:
                     base = f"http://127.0.0.1:{server.server_port}"
                     with urllib.request.urlopen(base + "/api/recent") as response:
@@ -114,6 +116,33 @@ class MiniAppTests(unittest.TestCase):
                     with self.assertRaises(urllib.error.HTTPError) as denied:
                         urllib.request.urlopen(base + "/api/watch")
                     self.assertEqual(denied.exception.code, 404)
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        urllib.request.urlopen(base + "/api/settings")
+                    self.assertEqual(denied.exception.code, 403)
+                    auth = {"Authorization": "tma " + signed_data()}
+                    payload = {"v": 1, "all": True, "scanning": True, "all_currency": "ton",
+                               "all_min_ton": "100", "all_max_ton": "", "all_max_stars": "",
+                               "selected": [], "filters": {}}
+                    request = urllib.request.Request(base + "/api/apply", data=json.dumps(payload).encode(),
+                        headers={**auth, "Content-Type": "application/json", "Origin": "https://dimkaww19.github.io"})
+                    with urllib.request.urlopen(request) as response:
+                        saved = json.load(response)
+                        self.assertEqual(saved["all_currency"], "ton")
+                        self.assertEqual(saved["all_min_ton"], "100")
+                        self.assertEqual(response.headers["Access-Control-Allow-Origin"], "https://dimkaww19.github.io")
+                    with urllib.request.urlopen(urllib.request.Request(base + "/api/settings", headers=auth)) as response:
+                        self.assertEqual(json.load(response)["all_min_ton"], "100")
+                    request = urllib.request.Request(base + "/api/apply", data=json.dumps(payload).encode(),
+                        headers={"Content-Type": "application/json"})
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        urllib.request.urlopen(request)
+                    self.assertEqual(denied.exception.code, 403)
+                    request = urllib.request.Request(base + "/api/apply", method="OPTIONS",
+                        headers={"Origin": "https://dimkaww19.github.io",
+                                 "Access-Control-Request-Headers": "authorization,content-type"})
+                    with urllib.request.urlopen(request) as response:
+                        self.assertEqual(response.status, 204)
+                        self.assertIn("Authorization", response.headers["Access-Control-Allow-Headers"])
                 finally:
                     server.shutdown()
                     server.server_close()

@@ -190,6 +190,23 @@ class TrackerTests(unittest.TestCase):
         candidate.resell_amount = [types.StarsAmount(100, 0)]
         self.assertEqual(recipients_for(self.db, 1, candidate, {42}), [42])
 
+    def test_ton_from_price_applies_to_selected_and_all_gifts(self):
+        register_subscriber(self.db, 42)
+        tracker.apply_webapp_settings(self.db, [SimpleNamespace(id=1)], 42, json.dumps({
+            "v": 1, "all": False, "selected": ["1"], "filters": {},
+            "all_currency": "ton", "all_min_ton": "100"}))
+        self.assertEqual(tracker.all_limits_for(self.db, 42)["all_min_ton"], "100")
+        with self.assertRaisesRegex(ValueError, "выше цены до"):
+            tracker.normalize_all_limits({"all_min_ton": "100", "all_max_ton": "50"})
+        cheap = gift(price=8_000_000_000)
+        expensive = gift(price=120_000_000_000)
+        self.assertEqual(recipients_for(self.db, 1, cheap, set()), [])
+        self.assertEqual(recipients_for(self.db, 1, expensive, set()), [42])
+        self.assertEqual(tracker.recipient_currency(self.db, 42, 1, set()), "ton")
+        save_setting(self.db, "all", "1", user_id=42)
+        self.assertEqual(recipients_for(self.db, 1, cheap, {42}), [])
+        self.assertEqual(recipients_for(self.db, 1, expensive, {42}), [42])
+
     def test_paused_user_receives_no_listings_and_resume_restores_filter(self):
         register_subscriber(self.db, 42)
         save_setting(self.db, "all", "1", user_id=42)
