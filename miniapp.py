@@ -18,7 +18,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from tracker import DB_PATH, all_currency_for, all_limits_for, filter_for, gift_name, image_path, save_all_currency, save_all_limits, save_filter, save_setting, setting, watched_ids
+from tracker import DB_PATH, all_currency_for, all_limits_for, filter_for, gift_name, image_path, recent_feed_payload, save_all_currency, save_all_limits, save_filter, save_scanning, save_setting, scanning_for, setting, watched_ids
 
 LOG = logging.getLogger("gift_tracker.miniapp")
 ROOT = Path(__file__).parent
@@ -144,6 +144,13 @@ def make_handler(bot_token: str, owner_id: int, gifts: list, load_options=None, 
                     LOG.exception("Could not load gift attributes for %s", gift_id)
                     self.send_json(502, {"error": "Не удалось загрузить фоны и узоры из Telegram"})
                 return
+            if path == "/api/recent":
+                if self.authorized_user_id() is None:
+                    self.send_json(403, {"error": "Нет доступа"})
+                    return
+                with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                    self.send_json(200, recent_feed_payload(db))
+                return
             if path != "/api/state":
                 self.send_json(404, {"error": "Не найдено"})
                 return
@@ -154,11 +161,13 @@ def make_handler(bot_token: str, owner_id: int, gifts: list, load_options=None, 
             with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
                 selected = watched_ids(db, user_id)
                 all_on = setting(db, "all", user_id=user_id) == "1"
+                scanning = scanning_for(db, user_id)
                 all_currency = all_currency_for(db, user_id)
                 all_limits = all_limits_for(db, user_id)
                 listings = db.execute("SELECT COUNT(*) FROM listings").fetchone()[0]
                 filters = {str(g.id): filter_for(db, g.id, user_id) for g in gifts}
-            self.send_json(200, {"all": all_on, "all_currency": all_currency, **all_limits,
+            self.send_json(200, {"all": all_on, "scanning": scanning,
+                                 "all_currency": all_currency, **all_limits,
                                  "selected": [str(gift_id) for gift_id in sorted(selected)],
                                  "listings": listings,
                                  "filters": filters,
@@ -195,6 +204,9 @@ def make_handler(bot_token: str, owner_id: int, gifts: list, load_options=None, 
                 elif mode == "all_limits":
                     with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
                         save_all_limits(db, user_id, data)
+                elif mode == "scanning" and type(data.get("enabled")) is bool:
+                    with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                        save_scanning(db, user_id, data["enabled"])
                 elif mode == "all" and type(data.get("enabled")) is bool:
                     with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
                         save_setting(db, "all", "1" if data["enabled"] else "0", user_id=user_id)
@@ -221,6 +233,32 @@ def make_handler(bot_token: str, owner_id: int, gifts: list, load_options=None, 
 
 def start_server(bot_token: str, owner_id: int, gifts: list, port: int = 8765, load_options=None, load_pattern=None):
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(bot_token, owner_id, gifts, load_options, load_pattern))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def start_feed_server(port: int = 8767):
+    """Expose only the already-public recent feed through an optional tunnel."""
+    class FeedHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            LOG.debug(fmt, *args)
+
+        def do_GET(self):
+            if urllib.parse.urlsplit(self.path).path != "/api/recent":
+                self.send_error(404)
+                return
+            with closing(sqlite3.connect(DB_PATH, timeout=5)) as db:
+                body = json.dumps(recent_feed_payload(db), ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "https://dimkaww19.github.io")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), FeedHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 

@@ -64,6 +64,13 @@ class MiniAppTests(unittest.TestCase):
                         self.assertTrue(json.load(response)["ok"])
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
                         self.assertEqual(json.load(response)["all_currency"], "stars")
+                    with urllib.request.urlopen(urllib.request.Request(base + "/api/recent", headers=auth)) as response:
+                        self.assertEqual(json.load(response)["listings"], 0)
+                    request = urllib.request.Request(base + "/api/watch", data=json.dumps({"mode": "scanning", "enabled": False}).encode(), headers={**auth, "Content-Type": "application/json"})
+                    with urllib.request.urlopen(request) as response:
+                        self.assertTrue(json.load(response)["ok"])
+                    with urllib.request.urlopen(urllib.request.Request(base + "/api/state", headers=auth)) as response:
+                        self.assertFalse(json.load(response)["scanning"])
                     request = urllib.request.Request(base + "/api/watch", data=json.dumps({"mode": "all_limits", "all_max_ton": "7", "all_max_stars": "125"}).encode(), headers={**auth, "Content-Type": "application/json"})
                     with urllib.request.urlopen(request) as response:
                         self.assertTrue(json.load(response)["ok"])
@@ -85,6 +92,28 @@ class MiniAppTests(unittest.TestCase):
                         saved_filter = json.load(response)["filters"]["123"]
                         self.assertEqual(saved_filter["max_ton"], "1.5")
                         self.assertEqual(saved_filter["currency"], "ton")
+                finally:
+                    server.shutdown()
+                    server.server_close()
+            finally:
+                miniapp.DB_PATH = old_path
+
+    def test_public_feed_server_exposes_only_recent_data(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old_path = miniapp.DB_PATH
+            miniapp.DB_PATH = Path(temp) / "state.sqlite3"
+            try:
+                with closing(sqlite3.connect(miniapp.DB_PATH)) as db:
+                    init_db(db)
+                server = miniapp.start_feed_server(port=0)
+                try:
+                    base = f"http://127.0.0.1:{server.server_port}"
+                    with urllib.request.urlopen(base + "/api/recent") as response:
+                        self.assertEqual(json.load(response)["listings"], 0)
+                        self.assertEqual(response.headers["Access-Control-Allow-Origin"], "https://dimkaww19.github.io")
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        urllib.request.urlopen(base + "/api/watch")
+                    self.assertEqual(denied.exception.code, 404)
                 finally:
                     server.shutdown()
                     server.server_close()

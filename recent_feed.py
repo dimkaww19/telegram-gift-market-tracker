@@ -34,12 +34,12 @@ def _github_token() -> str | None:
 
 
 def publish_recent_feed(payload: dict) -> bool:
-    """Publish changed listings at most once per minute; never expose credentials."""
+    """Publish changed listings and scan count at most once per minute."""
     global _last_attempt, _last_digest
     items = payload.get("items") or []
-    if not items:
-        return False
-    digest = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    data = {"items": items, "listings": payload.get("listings", 0),
+            "live_url": payload.get("live_url")}
+    digest = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     now = time.monotonic()
     if digest == _last_digest or now - _last_attempt < PUBLISH_INTERVAL:
         return False
@@ -48,7 +48,8 @@ def publish_recent_feed(payload: dict) -> bool:
     if not token:
         LOG.warning("Recent listings feed needs GITHUB_TOKEN or saved GitHub credentials")
         return False
-    body = json.dumps({"updated_at": datetime.now(timezone.utc).isoformat(), "items": items},
+    body = json.dumps({**data, "updated_at": payload.get("updated_at"),
+                       "published_at": datetime.now(timezone.utc).isoformat()},
                       ensure_ascii=False, separators=(",", ":"))
     request = urllib.request.Request(
         ISSUE_API, data=json.dumps({"body": body}, ensure_ascii=False).encode("utf-8"), method="PATCH",

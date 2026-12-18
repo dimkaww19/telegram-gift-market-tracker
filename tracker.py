@@ -164,6 +164,18 @@ def all_currency_for(db: sqlite3.Connection, user_id: int) -> str:
     return value if value in ("all", "ton", "stars") else "all"
 
 
+def scanning_for(db: sqlite3.Connection, user_id: int) -> bool:
+    return setting(db, "scanning", "1", user_id=user_id) == "1"
+
+
+def save_scanning(db: sqlite3.Connection, user_id: int, enabled: bool) -> None:
+    with db:
+        db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'scanning', ?)",
+                   (user_id, "1" if enabled else "0"))
+        if not enabled:
+            db.execute("DELETE FROM pending_alerts WHERE user_id = ?", (user_id,))
+
+
 def normalize_all_limits(data: dict) -> dict[str, str]:
     result = {}
     for key, minimum in (("all_max_ton", Decimal("7")), ("all_max_stars", Decimal("125"))):
@@ -471,7 +483,9 @@ def recent_feed_payload(db: sqlite3.Connection) -> dict:
         items.append({"gift_id": str(gift_id), "slug": slug, "title": title, "num": num,
                       "url": f"https://t.me/nft/{slug}", "price": price,
                       "seller": seller, "seen_at": datetime.fromtimestamp(seen_at, timezone.utc).isoformat().replace("+00:00", "Z")})
-    return {"updated_at": items[0]["seen_at"] if items else None, "items": items}
+    total = db.execute("SELECT count(*) FROM listings").fetchone()[0]
+    return {"updated_at": items[0]["seen_at"] if items else None,
+            "listings": total, "items": items}
 
 
 def status_line(db: sqlite3.Connection, catalog_size: int, targets: int, checked: int,
@@ -622,7 +636,9 @@ def welcome_menu(db: sqlite3.Connection, user_id: int, site_url: str | None = No
         currency = {"all": "TON и Stars", "ton": "только TON", "stars": "только Stars"}[all_currency_for(db, user_id)]
         limits = all_limits_for(db, user_id)
         following += f", {currency}, до {limits['all_max_ton'] or '∞'} TON / {limits['all_max_stars'] or '∞'} Stars"
-    buttons = [[Button.inline("🎁 Посмотреть подарки", b"catalog")],
+    scanning = scanning_for(db, user_id)
+    buttons = [[Button.inline("⏸ Остановить поиск" if scanning else "▶ Начать поиск", b"scan")],
+               [Button.inline("🎁 Посмотреть подарки", b"catalog")],
                [Button.inline("🔎 Найти подарок", b"search")]]
     if site_url:
         buttons.append([Button.inline("🌐 Открыть мини‑апп", b"app")])
@@ -630,7 +646,7 @@ def welcome_menu(db: sqlite3.Connection, user_id: int, site_url: str | None = No
     text = ("👋 Привет! Я слежу за новыми лотами на маркете подарков Telegram.\n\n"
             "Выбери подарки, цену, фон и узор — подходящие объявления со ссылкой пришлю сюда, в чат. "
             "Имя продавца покажу, когда оно доступно в Telegram.\n\n"
-            f"Сейчас отслеживается: {following}.")
+            f"Сейчас отслеживается: {following}. Поиск {'включён' if scanning else 'остановлен'}.")
     return text, buttons
 
 
@@ -648,15 +664,17 @@ def menu(db: sqlite3.Connection, gifts: list, page: int = 0, user_id: int | None
     shown = [gift for gift in gifts if query in gift_name(gift).casefold()]
     pages = max(1, (len(shown) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, pages - 1))
-    buttons = [[Button.inline("✅ Все подарки включены" if all_on else "🌍 Следить за всеми", b"all")],
+    scanning = scanning_for(db, user_id) if user_id is not None else True
+    buttons = [[Button.inline("⏸ Остановить поиск" if scanning else "▶ Начать поиск", b"scan")],
+               [Button.inline("✅ Все подарки включены" if all_on else "🌍 Следить за всеми", b"all")],
                [Button.inline("🔎 Найти подарок", b"search")]]
     if all_on and user_id is not None:
         currency = all_currency_for(db, user_id)
-        buttons.insert(1, [Button.inline(("✅ " if currency == mode else "") + label,
+        buttons.insert(2, [Button.inline(("✅ " if currency == mode else "") + label,
                                          f"all_currency:{mode}".encode())
                            for mode, label in (("all", "Всё"), ("ton", "💎 TON"), ("stars", "⭐ Stars"))])
         limits = all_limits_for(db, user_id)
-        buttons.insert(2, [Button.inline(f"💎 До {limits['all_max_ton'] or '∞'} TON", b"all_price:t"),
+        buttons.insert(3, [Button.inline(f"💎 До {limits['all_max_ton'] or '∞'} TON", b"all_price:t"),
                            Button.inline(f"⭐ До {limits['all_max_stars'] or '∞'} Stars", b"all_price:s")])
     if query:
         buttons.append([Button.inline("✖ Сбросить поиск", b"search_clear")])
@@ -680,6 +698,7 @@ def menu(db: sqlite3.Connection, gifts: list, page: int = 0, user_id: int | None
 
 def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url: str) -> str:
     state = {"all": setting(db, "all", user_id=user_id) == "1",
+             "scanning": scanning_for(db, user_id),
              "all_currency": all_currency_for(db, user_id),
              **all_limits_for(db, user_id),
              "selected": [str(gift_id) for gift_id in sorted(watched_ids(db, user_id))],
@@ -699,6 +718,9 @@ def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw
         raise ValueError("Неверные настройки")
     if payload.get("v") != 1 or type(payload.get("all")) is not bool:
         raise ValueError("Неверные настройки")
+    scanning = payload.get("scanning", True)
+    if type(scanning) is not bool:
+        raise ValueError("Неверное состояние поиска")
     all_currency = payload.get("all_currency", "all")
     if all_currency not in ("all", "ton", "stars"):
         raise ValueError("Неверная валюта для всех подарков")
@@ -723,6 +745,7 @@ def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw
         db.execute("DELETE FROM user_watched WHERE user_id = ?", (user_id,))
         db.executemany("INSERT INTO user_watched VALUES (?, ?)", ((user_id, gift_id) for gift_id in selected_ids))
         db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'all', ?)", (user_id, "1" if payload["all"] else "0"))
+        db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'scanning', ?)", (user_id, "1" if scanning else "0"))
         db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, 'all_currency', ?)", (user_id, all_currency))
         for key, value in all_limits.items():
             db.execute("INSERT OR REPLACE INTO user_settings VALUES (?, ?, ?)", (user_id, key, value))
@@ -736,6 +759,8 @@ def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw
 def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set[int]) -> list[int]:
     result = []
     for (user_id,) in db.execute("SELECT user_id FROM subscribers"):
+        if not scanning_for(db, user_id):
+            continue
         watching_all = user_id in all_on_users
         if not watching_all and gift_id not in watched_ids(db, user_id):
             continue
@@ -823,7 +848,7 @@ def trait_menu(gift, field: str, page: int, option_page: int, options: dict, sel
 
 
 async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connection,
-               gifts: list, config: Config) -> None:
+               gifts: list, config: Config, live_url: str | None = None) -> None:
     from recent_feed import publish_recent_feed
 
     cursor = 0
@@ -833,6 +858,21 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
     last_status = 0.0
     checked: set[int] = set()
     new_lots = sent = timeouts = errors = 0
+    publish_task: asyncio.Task | None = None
+
+    async def publish(payload: dict):
+        try:
+            await asyncio.to_thread(publish_recent_feed, payload)
+        except Exception:
+            LOG.exception("Не удалось обновить ленту новых лотов")
+
+    def schedule_publish():
+        nonlocal publish_task
+        if publish_task is None or publish_task.done():
+            payload = recent_feed_payload(db)
+            payload["live_url"] = live_url
+            publish_task = asyncio.create_task(publish(payload))
+
     while True:
         if time.monotonic() - last_catalog_refresh > 1800:
             try:
@@ -842,11 +882,15 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                 LOG.info("Каталог обновлён: %d коллекций", len(gifts))
             except Exception:
                 LOG.exception("Не удалось обновить каталог подарков")
+        active_users = {row[0] for row in db.execute("SELECT user_id FROM subscribers")
+                        if scanning_for(db, row[0])}
         all_on_users = {row[0] for row in db.execute(
-            "SELECT s.user_id FROM subscribers s JOIN user_settings u ON u.user_id = s.user_id WHERE u.key = 'all' AND u.value = '1'")}
-        selected = {row[0] for row in db.execute(
-            "SELECT DISTINCT w.gift_id FROM user_watched w JOIN subscribers s ON s.user_id = w.user_id")}
+            "SELECT user_id FROM user_settings WHERE key = 'all' AND value = '1'")
+            if row[0] in active_users}
+        selected = {gift_id for user_id, gift_id in db.execute("SELECT user_id, gift_id FROM user_watched")
+                    if user_id in active_users}
         targets = [g for g in gifts if all_on_users or g.id in selected]
+        schedule_publish()
         sent += await deliver_pending(bot, db, limit=5)
         if time.monotonic() - last_status >= 30:
             LOG.info(status_line(db, len(gifts), len(targets), len(checked & {g.id for g in targets}),
@@ -877,6 +921,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                             detailed_gift, users, chats = await seller_details(client, gift, result.users, result.chats)
                             if gift.slug in new_slugs:
                                 record_recent_listing(db, base.id, detailed_gift, users, chats)
+                                schedule_publish()
                             if recipients:
                                 db.executemany("INSERT OR REPLACE INTO pending_alerts VALUES (?, ?, ?, ?)",
                                                ((user_id, base.id, gift.slug,
@@ -898,6 +943,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                     db.execute("INSERT OR IGNORE INTO seeded VALUES (?)", (base.id,))
                     db.commit()
                 checked.add(base.id)
+                schedule_publish()
                 timeout_streak.pop(base.id, None)
                 retry_after.pop(base.id, None)
             except FloodWaitError as exc:
@@ -919,10 +965,7 @@ async def poll(client: TelegramClient, bot: TelegramClient, db: sqlite3.Connecti
                 LOG.info(status_line(db, len(gifts), len(targets), len(checked & {g.id for g in targets}),
                                      new_lots, sent, timeouts, errors))
                 last_status = time.monotonic()
-        try:
-            await asyncio.to_thread(publish_recent_feed, recent_feed_payload(db))
-        except Exception:
-            LOG.exception("Не удалось обновить ленту новых лотов")
+        schedule_publish()
 
 
 async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection, limit: int = 50,
@@ -936,6 +979,11 @@ async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection, limit: in
                           (limit,)).fetchall()
     sent = 0
     for user_id, gift_id, slug, message in rows:
+        if not scanning_for(db, user_id):
+            db.execute("DELETE FROM pending_alerts WHERE user_id = ? AND gift_id = ? AND slug = ?",
+                       (user_id, gift_id, slug))
+            db.commit()
+            continue
         try:
             await bot.send_message(user_id, message, parse_mode="html", link_preview=True)
         except UserIsBlockedError:
@@ -958,7 +1006,7 @@ async def deliver_pending(bot: TelegramClient, db: sqlite3.Connection, limit: in
 
 
 async def main() -> None:
-    from miniapp import set_menu_button, start_server, start_tunnel, wait_for_tunnel
+    from miniapp import set_menu_button, start_feed_server, start_server, start_tunnel, wait_for_tunnel
 
     config = load_config()
     db = sqlite3.connect(DB_PATH)
@@ -1001,6 +1049,8 @@ async def main() -> None:
 
     server = start_server(config.bot_token, config.owner_id, gifts, load_options=load_options, load_pattern=load_pattern)
     tunnel = None
+    feed_server = feed_tunnel = None
+    live_feed_url = None
     miniapp_url = None
     if config.site_url:
         miniapp_url = config.site_url
@@ -1009,6 +1059,23 @@ async def main() -> None:
         except Exception:
             LOG.exception("Could not reset Telegram menu button; chat controls still work")
         LOG.info("Мини-апп настроен: %s", miniapp_url)
+        try:
+            feed_server = start_feed_server()
+            feed_tunnel, candidate_url = await asyncio.to_thread(start_tunnel, 8767, 15)
+            if not await asyncio.to_thread(wait_for_tunnel, feed_tunnel, candidate_url + "/api/recent", 8):
+                raise RuntimeError("Прямая лента не отвечает через HTTPS")
+            live_feed_url = candidate_url
+            LOG.info("Прямая лента новых лотов: %s/api/recent", live_feed_url)
+        except Exception:
+            LOG.warning("Прямая лента недоступна; останется обновление через GitHub", exc_info=True)
+            if feed_tunnel:
+                feed_tunnel.terminate()
+                await asyncio.to_thread(feed_tunnel.wait, 5)
+                feed_tunnel = None
+            if feed_server:
+                feed_server.shutdown()
+                feed_server.server_close()
+                feed_server = None
     else:
         try:
             tunnel, miniapp_url = await asyncio.to_thread(start_tunnel)
@@ -1144,6 +1211,10 @@ async def main() -> None:
             save_setting(db, "all", "0" if setting(db, "all", user_id=user_id) == "1" else "1", user_id=user_id)
             db.execute("DELETE FROM pending_alerts WHERE user_id = ?", (user_id,))
             db.commit()
+        elif data == "scan":
+            save_scanning(db, user_id, not scanning_for(db, user_id))
+            if setting(db, "dashboard_view", "home", user_id=user_id) == "home":
+                view = welcome_menu(db, user_id, config.site_url)
         elif data.startswith("all_currency:"):
             currency = data.split(":", 1)[1]
             if currency not in ("all", "ton", "stars"):
@@ -1340,7 +1411,7 @@ async def main() -> None:
             await bot.send_message(user_id, "✅ Настройки мини-аппа сохранены.")
 
     try:
-        await poll(user, bot, db, gifts, config)
+        await poll(user, bot, db, gifts, config, live_feed_url)
     finally:
         if miniapp_url:
             try:
@@ -1350,6 +1421,12 @@ async def main() -> None:
         if tunnel:
             tunnel.terminate()
             await asyncio.to_thread(tunnel.wait, 5)
+        if feed_tunnel:
+            feed_tunnel.terminate()
+            await asyncio.to_thread(feed_tunnel.wait, 5)
+        if feed_server:
+            feed_server.shutdown()
+            feed_server.server_close()
         server.shutdown()
         server.server_close()
         await user.disconnect()

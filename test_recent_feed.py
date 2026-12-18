@@ -11,7 +11,8 @@ class RecentFeedTests(unittest.TestCase):
         recent_feed._last_digest = ""
 
     def test_publishes_changes_once_per_interval(self):
-        payload = {"updated_at": None, "items": [{"slug": "Rose-1", "price": "1 TON"}]}
+        payload = {"updated_at": None, "listings": 1,
+                   "items": [{"slug": "Rose-1", "price": "1 TON"}]}
         response = unittest.mock.MagicMock()
         response.__enter__.return_value = response
         with patch.object(recent_feed, "_github_token", return_value="secret"), \
@@ -25,9 +26,18 @@ class RecentFeedTests(unittest.TestCase):
         self.assertEqual(request.get_method(), "PATCH")
         body = json.loads(json.loads(request.data)["body"])
         self.assertEqual(body["items"], [{"slug": "Rose-2"}])
+        self.assertEqual(body["listings"], 1)
+        self.assertIn("published_at", body)
         self.assertNotIn("secret", request.data.decode())
 
-    def test_empty_feed_is_not_published(self):
-        with patch.object(recent_feed, "_github_token") as token:
-            self.assertFalse(recent_feed.publish_recent_feed({"items": []}))
-            token.assert_not_called()
+    def test_count_or_live_url_change_publishes_without_new_items(self):
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value = response
+        with patch.object(recent_feed, "_github_token", return_value="secret"), \
+             patch.object(recent_feed.time, "monotonic", side_effect=[100, 161, 222]), \
+             patch.object(recent_feed.urllib.request, "urlopen", return_value=response) as urlopen:
+            self.assertTrue(recent_feed.publish_recent_feed({"items": [], "listings": 0}))
+            self.assertTrue(recent_feed.publish_recent_feed({"items": [], "listings": 4}))
+            self.assertTrue(recent_feed.publish_recent_feed({"items": [], "listings": 4,
+                                                              "live_url": "https://example.trycloudflare.com"}))
+        self.assertEqual(urlopen.call_count, 3)

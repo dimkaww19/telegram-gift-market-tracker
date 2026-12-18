@@ -12,7 +12,7 @@ GIFTS = [
     {"id": "3", "name": "Eternal Rose", "count": 56, "image": "demo/eternalrose.webp"},
     {"id": "4", "name": "Durov's Cap", "count": 134, "image": "demo/durovscap.webp"},
 ]
-state = {"all": False, "all_currency": "all", "all_max_ton": "", "all_max_stars": "",
+state = {"all": False, "scanning": True, "all_currency": "all", "all_max_ton": "", "all_max_stars": "",
          "selected": ["1"], "listings": 529, "filters": {}, "gifts": GIFTS}
 
 
@@ -75,6 +75,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 return
             if data.get("mode") == "all" and type(data.get("enabled")) is bool:
                 state["all"] = data["enabled"]
+            elif data.get("mode") == "scanning" and type(data.get("enabled")) is bool:
+                state["scanning"] = data["enabled"]
             elif data.get("mode") == "all_currency" and data.get("currency") in ("all", "ton", "stars"):
                 state["all_currency"] = data["currency"]
             elif data.get("mode") == "all_limits":

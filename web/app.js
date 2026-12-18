@@ -4,8 +4,10 @@ const isLocalPreview = location.protocol === "file:";
 const isStaticSite = Boolean(window.MARKET_STATIC);
 let staticCatalog = null;
 let staticState = null;
+let staticAppliedScanning = true;
 const previewState = {
   all: false,
+  scanning: true,
   all_currency: "all",
   all_max_ton: "",
   all_max_stars: "",
@@ -31,6 +33,12 @@ const panel = document.getElementById("filter-panel");
 const catalogPanel = document.getElementById("catalog-panel");
 const openCatalogButton = document.getElementById("open-catalog");
 const recentList = document.getElementById("recent-list");
+const recentSection = document.getElementById("recent-section");
+const recentTab = document.getElementById("recent-tab");
+const settingsTab = document.getElementById("settings-tab");
+const recentRefresh = document.getElementById("recent-refresh");
+const scanControl = document.getElementById("scan-control");
+const scanToggle = document.getElementById("scan-toggle");
 const pickerOverlay = document.getElementById("picker-overlay");
 const pickerSheet = document.querySelector(".picker-sheet");
 const pickerShade = document.querySelector(".picker-shade");
@@ -50,6 +58,7 @@ let closeTimer = null;
 let gripStartY = null;
 let gripDistance = 0;
 let catalogOpen = false;
+let currentView = "settings";
 
 function setTheme(theme) {
   if (!["green", "brown", "peach", "blue"].includes(theme)) return;
@@ -116,6 +125,7 @@ async function api(path, body) {
     }
     if (path === "/api/watch") {
       if (body.mode === "all") staticState.all = body.enabled;
+      if (body.mode === "scanning") staticState.scanning = body.enabled;
       if (body.mode === "all_currency") staticState.all_currency = body.currency;
       if (body.mode === "all_limits") {
         staticState.all_max_ton = body.max_ton;
@@ -152,6 +162,7 @@ async function api(path, body) {
     }
     if (path === "/api/watch") {
       if (body.mode === "all") previewState.all = body.enabled;
+      if (body.mode === "scanning") previewState.scanning = body.enabled;
       if (body.mode === "all_currency") previewState.all_currency = body.currency;
       if (body.mode === "all_limits") {
         previewState.all_max_ton = body.max_ton;
@@ -181,6 +192,12 @@ async function api(path, body) {
 
 function render() {
   if (!state) return;
+  const scanning = state.scanning !== false;
+  document.getElementById("scan-state").textContent = isStaticSite && scanning !== staticAppliedScanning
+    ? scanning ? "Поиск включится после применения" : "Поиск остановится после применения"
+    : scanning ? "Поиск включён" : "Поиск остановлен";
+  scanToggle.textContent = scanning ? "Остановить поиск" : "Начать поиск";
+  scanToggle.disabled = busy;
   const selected = new Set(state.selected.map(String));
   document.getElementById("watch-count").textContent = state.all ? "ВСЕ" : String(selected.size);
   document.getElementById("seen-count").textContent = new Intl.NumberFormat("ru-RU").format(state.listings);
@@ -468,15 +485,52 @@ async function refresh() {
     ? '<span class="live-dot"></span>Мини‑апп'
     : isLocalPreview
     ? '<span class="live-dot"></span>Демо'
-    : '<span class="live-dot"></span>Сканирование';
+    : `<span class="live-dot"></span>${state.scanning === false ? "Поиск остановлен" : "Сканирование"}`;
   render();
-  if (latestRecentFeed) renderRecent(latestRecentFeed);
+  if (latestRecentFeed) { lastItemsSignature = ""; renderRecent(latestRecentFeed, lastRecentSource); }
 }
 
 const recentFeedUrl = "https://api.github.com/repos/dimkaww19/telegram-gift-market-tracker/issues/1";
-let lastRecentFetch = 0;
-let recentLoading = false;
+const issuePollMs = 75000;
+let lastIssueFetch = 0;
+let issueLoading = false;
+let liveLoading = false;
+let liveUrl = null;
+let liveFailures = 0;
+let lastLiveSuccess = 0;
+let lastItemsSignature = "";
 let latestRecentFeed = null;
+let lastRecentSource = "issue";
+
+function safeLiveUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || !url.hostname.endsWith(".trycloudflare.com")) return null;
+    return new URL("/api/recent", url).href;
+  } catch (_) { return null; }
+}
+
+function setView(view) {
+  currentView = view;
+  const recent = view === "recent";
+  settingsTab.classList.toggle("is-active", !recent);
+  settingsTab.setAttribute("aria-pressed", String(!recent));
+  recentTab.classList.toggle("is-active", recent);
+  recentTab.setAttribute("aria-pressed", String(recent));
+  document.querySelector(".intro").hidden = recent;
+  document.querySelector(".overview").hidden = recent;
+  document.querySelector(".controls").hidden = recent;
+  if (recent) closeFilters();
+  scanControl.hidden = recent;
+  recentSection.hidden = !recent;
+  if (isStaticSite) document.getElementById("static-actions").hidden = recent;
+  if (recent) {
+    document.getElementById("recent-indicator").hidden = true;
+    loadLiveRecent();
+    loadRecent();
+  }
+  window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+}
 
 function safeGiftUrl(value) {
   try {
@@ -491,11 +545,25 @@ function dateLabel(value) {
   return new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
-function renderRecent(feed) {
-  recentList.replaceChildren();
+function renderRecent(feed, source = "issue") {
+  lastRecentSource = source;
   const items = Array.isArray(feed.items) ? feed.items : [];
-  document.getElementById("recent-updated").textContent = feed.updated_at
-    ? `Обновлено ${dateLabel(feed.updated_at)}` : "Ожидаем новые лоты";
+  if (Number.isSafeInteger(feed.listings) && feed.listings >= 0) {
+    if (state) state.listings = feed.listings;
+    if (staticState) staticState.listings = feed.listings;
+    document.getElementById("seen-count").textContent = new Intl.NumberFormat("ru-RU").format(feed.listings);
+  }
+  document.getElementById("recent-updated").textContent = source === "live"
+    ? `Связь с ботом · ${dateLabel(new Date().toISOString())}`
+    : feed.published_at || feed.updated_at
+      ? `Обновлено · ${dateLabel(feed.published_at || feed.updated_at)}` : "Ожидаем новые лоты";
+  const signature = JSON.stringify(items.map(item => item.slug));
+  if (lastItemsSignature && signature !== lastItemsSignature && currentView !== "recent") {
+    document.getElementById("recent-indicator").hidden = false;
+  }
+  if (signature === lastItemsSignature) return;
+  lastItemsSignature = signature;
+  recentList.replaceChildren();
   if (!items.length) {
     const empty = document.createElement("p");
     empty.className = "recent-empty";
@@ -541,28 +609,76 @@ function renderRecent(feed) {
 }
 
 async function loadRecent(force = false) {
-  if (recentLoading || (!force && Date.now() - lastRecentFetch < 90000)) return;
-  recentLoading = true;
-  lastRecentFetch = Date.now();
+  if (!isStaticSite && !isLocalPreview) return loadLocalRecent();
+  if (issueLoading || Date.now() - lastIssueFetch < (force ? 15000 : issuePollMs)) return;
+  issueLoading = true;
+  lastIssueFetch = Date.now();
+  recentRefresh.disabled = true;
   try {
-    const response = await fetch(`${recentFeedUrl}?t=${Math.floor(Date.now() / 90000)}`, { cache: "no-store" });
+    const response = await fetch(`${recentFeedUrl}?t=${Date.now()}`, { cache: "no-store" });
     if (!response.ok) throw new Error("Источник временно недоступен");
     const issue = await response.json();
-    latestRecentFeed = JSON.parse(issue.body || "{}");
-    renderRecent(latestRecentFeed);
-  } catch (_) {
-    if (!recentList.querySelector(".recent-card")) {
-      recentList.innerHTML = '<p class="recent-empty">Недавние лоты сейчас недоступны. Попробуй открыть раздел чуть позже.</p>';
+    const issueFeed = JSON.parse(issue.body || "{}");
+    liveUrl = safeLiveUrl(issueFeed.live_url);
+    const issueTime = Date.parse(issueFeed.published_at || issueFeed.updated_at || "");
+    const currentTime = Date.parse(latestRecentFeed?.published_at || latestRecentFeed?.updated_at || "");
+    if (Date.now() - lastLiveSuccess > 15000 && !(issueTime < currentTime)) {
+      latestRecentFeed = issueFeed;
+      renderRecent(issueFeed);
     }
-    document.getElementById("recent-updated").textContent = "Нет связи";
+    if (liveUrl) loadLiveRecent();
+  } catch (_) {
+    if (Date.now() - lastLiveSuccess > 15000) {
+      if (!recentList.querySelector(".recent-card")) {
+        recentList.innerHTML = '<p class="recent-empty">Недавние лоты сейчас недоступны. Попробуй открыть раздел чуть позже.</p>';
+      }
+      document.getElementById("recent-updated").textContent = "Нет связи с лентой";
+    }
   } finally {
-    recentLoading = false;
+    issueLoading = false;
+    recentRefresh.disabled = false;
   }
 }
 
+async function loadLiveRecent() {
+  if (!liveUrl || liveLoading || document.hidden) return;
+  liveLoading = true;
+  try {
+    const response = await fetch(`${liveUrl}?t=${Date.now()}`, { cache: "no-store", credentials: "omit" });
+    if (!response.ok) throw new Error("Прямое соединение недоступно");
+    latestRecentFeed = await response.json();
+    renderRecent(latestRecentFeed, "live");
+    lastLiveSuccess = Date.now();
+    liveFailures = 0;
+  } catch (_) {
+    if (++liveFailures >= 3) {
+      liveUrl = null;
+      document.getElementById("recent-updated").textContent = "Прямой эфир недоступен · данные из ленты";
+    }
+  } finally {
+    liveLoading = false;
+  }
+}
+
+let localRecentLoading = false;
+async function loadLocalRecent() {
+  if (localRecentLoading || !initData || document.hidden) return;
+  localRecentLoading = true;
+  try {
+    latestRecentFeed = await api("/api/recent");
+    renderRecent(latestRecentFeed, "live");
+  } catch (_) {
+    document.getElementById("recent-updated").textContent = "Нет связи с ботом";
+  } finally { localRecentLoading = false; }
+}
+
 loadRecent();
-setInterval(() => { if (!document.hidden) loadRecent(); }, 90000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) loadRecent(); });
+setInterval(() => { if (!document.hidden) loadRecent(); }, issuePollMs);
+setInterval(() => { if (!document.hidden) loadLiveRecent(); }, 6000);
+setInterval(() => { if (!document.hidden && !isStaticSite && !isLocalPreview) loadLocalRecent(); }, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { loadRecent(); loadLiveRecent(); }
+});
 
 async function change(body) {
   if (busy) return;
@@ -572,6 +688,9 @@ async function change(body) {
   try {
     await api("/api/watch", body);
     await refresh();
+    if (isStaticSite && body.mode === "scanning") {
+      showNotice("Режим поиска выбран. Нажми «Применить в боте», чтобы он заработал.");
+    }
     webapp?.HapticFeedback?.selectionChanged();
   } catch (error) {
     showNotice(error.message);
@@ -583,6 +702,14 @@ async function change(body) {
 }
 
 all.addEventListener("change", () => change({ mode: "all", enabled: all.checked }));
+scanToggle.addEventListener("click", () => change({ mode: "scanning", enabled: state?.scanning === false }));
+settingsTab.addEventListener("click", () => setView("settings"));
+recentTab.addEventListener("click", () => setView("recent"));
+recentRefresh.addEventListener("click", () => {
+  if (!isStaticSite && !isLocalPreview) loadLocalRecent();
+  else if (liveUrl) loadLiveRecent();
+  else loadRecent(true);
+});
 globalCurrency.addEventListener("change", event => {
   if (event.target.name === "all-currency") change({ mode: "all_currency", currency: event.target.value });
 });
@@ -626,7 +753,8 @@ document.getElementById("static-apply").addEventListener("click", () => {
   const filters = Object.fromEntries(Object.entries(staticState.filters).filter(([, values]) =>
     values && (values.max_ton || values.max_stars || values.backdrop_id || values.pattern_id ||
       (values.currency && values.currency !== "all"))));
-  const payload = JSON.stringify({ v: 1, all: staticState.all, all_currency: staticState.all_currency || "all",
+  const payload = JSON.stringify({ v: 1, all: staticState.all, scanning: staticState.scanning !== false,
+    all_currency: staticState.all_currency || "all",
     all_max_ton: staticState.all_max_ton || "", all_max_stars: staticState.all_max_stars || "",
     selected: staticState.selected.map(String), filters });
   if (new TextEncoder().encode(payload).length > 4096) {
@@ -693,7 +821,9 @@ if (isStaticSite) {
       const encoded = new URLSearchParams(location.search).get("state") || "";
       if (encoded) saved = JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")));
     } catch (_) { /* Opened without a state snapshot */ }
-    staticState = { all: !!saved.all, all_currency: ["all", "ton", "stars"].includes(saved.all_currency) ? saved.all_currency : "all",
+    staticAppliedScanning = saved.scanning !== false;
+    staticState = { all: !!saved.all, scanning: staticAppliedScanning,
+      all_currency: ["all", "ton", "stars"].includes(saved.all_currency) ? saved.all_currency : "all",
       all_max_ton: String(saved.all_max_ton || ""), all_max_stars: String(saved.all_max_stars || ""),
       selected: Array.isArray(saved.selected) ? saved.selected.map(String) : [],
       filters: saved.filters && typeof saved.filters === "object" ? saved.filters : {},

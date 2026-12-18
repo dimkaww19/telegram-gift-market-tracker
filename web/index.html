@@ -17,6 +17,8 @@
       <div class="top-actions"><div class="theme-wrap"><button id="theme-button" class="theme-button" type="button" aria-label="Выбрать цветовую тему" aria-expanded="false" aria-controls="theme-menu"><span class="theme-button-icon" aria-hidden="true">◐</span></button><div id="theme-menu" class="theme-menu" hidden><span class="theme-menu-title">ЦВЕТ ИНТЕРФЕЙСА</span><button type="button" data-theme="green"><i class="theme-chip green"></i>Лайм <span class="theme-selected">✓</span></button><button type="button" data-theme="brown"><i class="theme-chip brown"></i>Тёплый коричневый <span class="theme-selected">✓</span></button><button type="button" data-theme="peach"><i class="theme-chip peach"></i>Персиковый <span class="theme-selected">✓</span></button><button type="button" data-theme="blue"><i class="theme-chip blue"></i>Голубой <span class="theme-selected">✓</span></button></div></div><span class="live" id="live"><span class="live-dot"></span>Загрузка</span></div>
     </header>
 
+    <nav class="view-tabs" aria-label="Разделы мини-аппа"><button id="settings-tab" type="button" class="is-active" aria-pressed="true">Настройки</button><button id="recent-tab" type="button" aria-pressed="false">Недавние лоты <span id="recent-indicator" hidden>●</span></button></nav>
+
     <section class="intro" aria-labelledby="page-title">
       <p class="eyebrow">НАБЛЮДЕНИЕ ЗА ПОДАРКАМИ · TELEGRAM</p>
       <h1 id="page-title">Лоты под<br><em>контролем.</em></h1>
@@ -27,6 +29,8 @@
       <div><strong id="watch-count">—</strong><span>КОЛЛЕКЦИЙ<br>В НАБЛЮДЕНИИ</span></div>
       <div><strong id="seen-count">—</strong><span>ЛОТОВ<br>УЖЕ ЗАМЕЧЕНО</span></div>
     </section>
+
+    <div id="scan-control" class="scan-control"><div><strong id="scan-state">Поиск включён</strong><small>Проверка новых объявлений и уведомления</small></div><button id="scan-toggle" type="button">Остановить поиск</button></div>
 
     <section class="controls" aria-labelledby="collections-title">
       <div class="section-title"><div><p class="eyebrow">НАСТРОЙКА ПОИСКА</p><h2 id="collections-title">Коллекции</h2></div><span id="total-count" class="total">—</span></div>
@@ -51,7 +55,7 @@
       <p class="filter-hint">Если заданы оба порога цены, подойдёт лот с TON или Stars ниже соответствующего порога.</p>
       <div class="filter-actions"><button id="filter-clear" type="button">Сбросить</button><button id="filter-save" type="button">Сохранить фильтры</button></div>
     </section>
-    <section id="recent-section" class="recent-section" aria-labelledby="recent-title"><div class="section-title"><div><p class="eyebrow">МАРКЕТ TELEGRAM</p><h2 id="recent-title">Недавние лоты</h2></div><span id="recent-updated" class="total">Обновление…</span></div><p class="recent-help">Новые объявления появляются здесь после проверки ботом. Данные обновляются по мере работы сканера.</p><div id="recent-list" class="recent-list" aria-live="polite"><p class="empty">Загружаем недавние объявления…</p></div></section>
+    <section id="recent-section" class="recent-section" aria-labelledby="recent-title" hidden><div class="section-title"><div><p class="eyebrow">МАРКЕТ TELEGRAM</p><h2 id="recent-title">Недавние лоты</h2></div><div class="recent-meta"><span id="recent-updated" class="total">Обновление…</span><button id="recent-refresh" type="button">Обновить</button></div></div><p class="recent-help">Новые лоты появляются после проверки ботом. Лента обновляется автоматически, когда этот раздел открыт.</p><div id="recent-list" class="recent-list" aria-live="polite"><p class="empty">Загружаем недавние объявления…</p></div></section>
     <div id="static-actions" class="static-actions" hidden><span>Настройки заработают после подтверждения в чате.</span><button id="static-apply" type="button">Применить в боте</button></div>
     <div id="picker-overlay" class="picker-overlay" hidden><div class="picker-shade"></div><section class="picker-sheet" role="dialog" aria-modal="true" aria-labelledby="picker-title"><button id="picker-grip" class="picker-grip" type="button" aria-label="Потяни вниз или нажми, чтобы закрыть"><span class="picker-handle"></span></button><header class="picker-head"><div><p class="eyebrow">ВЫБОР АТРИБУТА</p><h2 id="picker-title">Фон</h2></div><button id="picker-close" type="button" aria-label="Закрыть выбор">×</button></header><label class="picker-search"><span aria-hidden="true">⌕</span><input id="picker-query" type="search" placeholder="Найти вариант" autocomplete="off"></label><div id="picker-list" class="picker-list"></div></section></div>
     <footer>МАРКЕТ / ТРЕКЕР <span>ЛОКАЛЬНЫЙ МОНИТОРИНГ</span></footer>

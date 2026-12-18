@@ -89,9 +89,10 @@ class TrackerTests(unittest.TestCase):
         gifts = [SimpleNamespace(id=1, title="Eternal Rose")]
         title, buttons = menu(self.db, gifts)
         self.assertIn("выбрано: 0", title)
-        self.assertIn("🌹 Eternal Rose", buttons[2][0].text)
+        self.assertTrue(any("🌹 Eternal Rose" in button.text for row in buttons for button in row))
         self.assertNotIn("⬜", str(buttons))
-        self.assertEqual(buttons[1][0].data, b"search")
+        self.assertEqual(buttons[0][0].data, b"scan")
+        self.assertTrue(any(button.data == b"search" for row in buttons for button in row))
         self.assertEqual(buttons[-2][0].data, b"home")
 
     def test_welcome_then_search_results(self):
@@ -99,9 +100,10 @@ class TrackerTests(unittest.TestCase):
                  SimpleNamespace(id=2, title="Plush Pepe")]
         title, buttons = tracker.welcome_menu(self.db, 42, "https://example.com")
         self.assertIn("Привет", title)
-        self.assertEqual(buttons[0][0].data, b"catalog")
-        self.assertEqual(buttons[1][0].data, b"search")
-        self.assertEqual(buttons[2][0].data, b"app")
+        self.assertEqual(buttons[0][0].data, b"scan")
+        self.assertTrue(any(button.data == b"catalog" for row in buttons for button in row))
+        self.assertTrue(any(button.data == b"search" for row in buttons for button in row))
+        self.assertTrue(any(button.data == b"app" for row in buttons for button in row))
         save_setting(self.db, "search_query", "pepe", user_id=42)
         title, buttons = menu(self.db, gifts, user_id=42)
         self.assertIn("Результаты: pepe · 1", title)
@@ -188,6 +190,18 @@ class TrackerTests(unittest.TestCase):
         candidate.resell_amount = [types.StarsAmount(100, 0)]
         self.assertEqual(recipients_for(self.db, 1, candidate, {42}), [42])
 
+    def test_paused_user_receives_no_listings_and_resume_restores_filter(self):
+        register_subscriber(self.db, 42)
+        save_setting(self.db, "all", "1", user_id=42)
+        self.db.execute("INSERT INTO pending_alerts VALUES (42, 1, 'Test-1', 'old')")
+        self.db.commit()
+        tracker.save_scanning(self.db, 42, False)
+        self.assertFalse(tracker.scanning_for(self.db, 42))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pending_alerts").fetchone()[0], 0)
+        self.assertEqual(recipients_for(self.db, 1, gift(), {42}), [])
+        tracker.save_scanning(self.db, 42, True)
+        self.assertEqual(recipients_for(self.db, 1, gift(), {42}), [42])
+
     def test_large_gift_id_round_trips_as_string(self):
         gift_id = 6000000000000000001
         gifts = [SimpleNamespace(id=gift_id, title="Large ID")]
@@ -203,6 +217,10 @@ class TrackerTests(unittest.TestCase):
             "all_currency": "stars", "all_max_stars": "125", "selected": [str(gift_id)], "filters": {}}))
         self.assertEqual(watched_ids(self.db, 42), {gift_id})
         self.assertEqual(tracker.all_limits_for(self.db, 42)["all_max_stars"], "125")
+        self.assertTrue(tracker.scanning_for(self.db, 42))
+        tracker.apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": True,
+            "scanning": False, "selected": [], "filters": {}}))
+        self.assertFalse(tracker.scanning_for(self.db, 42))
 
     def test_status_line_reports_clear_counts(self):
         record_listings(self.db, 1, [gift()])
