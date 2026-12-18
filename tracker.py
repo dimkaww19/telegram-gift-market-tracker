@@ -1061,8 +1061,8 @@ async def main() -> None:
         LOG.info("Мини-апп настроен: %s", miniapp_url)
         try:
             feed_server = start_feed_server()
-            feed_tunnel, candidate_url = await asyncio.to_thread(start_tunnel, 8767, 15)
-            if not await asyncio.to_thread(wait_for_tunnel, feed_tunnel, candidate_url + "/api/recent", 8):
+            feed_tunnel, candidate_url = await asyncio.to_thread(start_tunnel, 8767, 45)
+            if not await asyncio.to_thread(wait_for_tunnel, feed_tunnel, candidate_url + "/api/recent", 60):
                 raise RuntimeError("Прямая лента не отвечает через HTTPS")
             live_feed_url = candidate_url
             LOG.info("Прямая лента новых лотов: %s/api/recent", live_feed_url)

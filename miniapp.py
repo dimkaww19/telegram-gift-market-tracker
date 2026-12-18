@@ -269,7 +269,8 @@ def start_tunnel(port: int = 8765, timeout: int = 45):
     if not executable:
         raise RuntimeError("cloudflared.exe не найден. Запусти Старт.bat для установки.")
     flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-    process = subprocess.Popen([executable, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+    process = subprocess.Popen([executable, "tunnel", "--no-autoupdate", "--protocol", "http2",
+                                "--url", f"http://127.0.0.1:{port}"],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                text=True, errors="replace", creationflags=flags)
     messages = queue.Queue()
