@@ -725,7 +725,7 @@ def webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int) -> dict:
 def webapp_start_url(db: sqlite3.Connection, gifts: list, user_id: int, site_url: str) -> str:
     state = webapp_settings(db, gifts, user_id)
     encoded = base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode().rstrip("=")
-    return f"{site_url}/?state={encoded}"
+    return f"{site_url}/?v=3&state={encoded}"
 
 
 def apply_webapp_settings(db: sqlite3.Connection, gifts: list, user_id: int, raw: str) -> None:
