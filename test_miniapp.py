@@ -121,7 +121,7 @@ class MiniAppTests(unittest.TestCase):
                     self.assertEqual(denied.exception.code, 403)
                     auth = {"Authorization": "tma " + signed_data()}
                     payload = {"v": 1, "all": True, "scanning": True, "all_currency": "ton",
-                               "all_min_ton": "100", "all_max_ton": "", "all_max_stars": "",
+                               "all_min_ton": "100", "all_min_stars": "125", "all_max_ton": "", "all_max_stars": "",
                                "selected": [], "filters": {}}
                     request = urllib.request.Request(base + "/api/apply", data=json.dumps(payload).encode(),
                         headers={**auth, "Content-Type": "application/json", "Origin": "https://dimkaww19.github.io"})
@@ -131,7 +131,10 @@ class MiniAppTests(unittest.TestCase):
                         self.assertEqual(saved["all_min_ton"], "100")
                         self.assertEqual(response.headers["Access-Control-Allow-Origin"], "https://dimkaww19.github.io")
                     with urllib.request.urlopen(urllib.request.Request(base + "/api/settings", headers=auth)) as response:
-                        self.assertEqual(json.load(response)["all_min_ton"], "100")
+                        reloaded = json.load(response)
+                        self.assertEqual(reloaded["all_currency"], "ton")
+                        self.assertEqual(reloaded["all_min_ton"], "100")
+                        self.assertEqual(reloaded["all_min_stars"], "125")
                     request = urllib.request.Request(base + "/api/apply", data=json.dumps(payload).encode(),
                         headers={"Content-Type": "application/json"})
                     with self.assertRaises(urllib.error.HTTPError) as denied:

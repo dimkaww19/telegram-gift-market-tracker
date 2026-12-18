@@ -179,29 +179,32 @@ def save_scanning(db: sqlite3.Connection, user_id: int, enabled: bool) -> None:
 def normalize_all_limits(data: dict) -> dict[str, str]:
     result = {}
     for key, minimum in (("all_min_ton", Decimal("7")), ("all_max_ton", Decimal("7")),
-                         ("all_max_stars", Decimal("125"))):
+                         ("all_min_stars", Decimal("125")), ("all_max_stars", Decimal("125"))):
         value = str(data.get(key) or "").strip().replace(",", ".")
         if not value:
-            result[key] = ""
+            result[key] = decimal_text(minimum) if key.startswith("all_min_") else ""
             continue
         try:
             number = Decimal(value)
         except InvalidOperation:
             raise ValueError(f"Неверная цена: {key}") from None
         if not number.is_finite() or number < minimum:
-            unit = "TON" if key == "all_max_ton" else "Stars"
+            unit = "TON" if key.endswith("_ton") else "Stars"
             raise ValueError(f"Минимальный предел — {decimal_text(minimum)} {unit}")
-        if key == "all_max_stars" and number != number.to_integral_value():
+        if key.endswith("_stars") and number != number.to_integral_value():
             raise ValueError("Предел в Stars должен быть целым числом")
         result[key] = decimal_text(number)
     if result["all_min_ton"] and result["all_max_ton"] and Decimal(result["all_min_ton"]) > Decimal(result["all_max_ton"]):
         raise ValueError("Цена от TON не может быть выше цены до TON")
+    if result["all_min_stars"] and result["all_max_stars"] and Decimal(result["all_min_stars"]) > Decimal(result["all_max_stars"]):
+        raise ValueError("Цена от Stars не может быть выше цены до Stars")
     return result
 
 
 def all_limits_for(db: sqlite3.Connection, user_id: int) -> dict[str, str]:
-    return {key: setting(db, key, "", user_id=user_id)
-            for key in ("all_min_ton", "all_max_ton", "all_max_stars")}
+    return {key: setting(db, key, "", user_id=user_id) or
+            ({"all_min_ton": "7", "all_min_stars": "125"}.get(key, ""))
+            for key in ("all_min_ton", "all_max_ton", "all_min_stars", "all_max_stars")}
 
 
 def save_all_limits(db: sqlite3.Connection, user_id: int, data: dict) -> None:
@@ -293,10 +296,14 @@ def matches_filter(gift, criteria: dict) -> bool:
     allowed = ("max_ton",) if currency == "ton" else (("max_stars",) if currency == "stars" else tuple(limits))
     if currency != "all" and not any(limits[key] for key in allowed):
         return False
-    requested = [key for key in allowed if criteria.get(key) or (key == "max_ton" and criteria.get("min_ton"))]
+    requested = [key for key in allowed if criteria.get(key) or
+                 (key == "max_ton" and criteria.get("min_ton")) or
+                 (key == "max_stars" and criteria.get("min_stars"))]
     if requested:
         def within_price(key, price):
             if key == "max_ton" and criteria.get("min_ton") and price < Decimal(criteria["min_ton"]):
+                return False
+            if key == "max_stars" and criteria.get("min_stars") and price < Decimal(criteria["min_stars"]):
                 return False
             return not criteria.get(key) or price <= Decimal(criteria[key])
         if not any(any(within_price(key, price) for price in limits[key]) for key in requested):
@@ -643,8 +650,8 @@ def welcome_menu(db: sqlite3.Connection, user_id: int, site_url: str | None = No
     if all_on:
         currency = {"all": "TON и Stars", "ton": "только TON", "stars": "только Stars"}[all_currency_for(db, user_id)]
         limits = all_limits_for(db, user_id)
-        following += (f", {currency}, TON от {limits['all_min_ton'] or '0'} до {limits['all_max_ton'] or '∞'}, "
-                      f"Stars до {limits['all_max_stars'] or '∞'}")
+        following += (f", {currency}, TON от {limits['all_min_ton']} до {limits['all_max_ton'] or '∞'}, "
+                      f"Stars от {limits['all_min_stars']} до {limits['all_max_stars'] or '∞'}")
     scanning = scanning_for(db, user_id)
     buttons = [[Button.inline("⏸ Остановить поиск" if scanning else "▶ Начать поиск", b"scan")],
                [Button.inline("🎁 Посмотреть подарки", b"catalog")],
@@ -783,6 +790,7 @@ def recipients_for(db: sqlite3.Connection, gift_id: int, gift, all_on_users: set
             criteria["currency"] = global_currency
         limits = all_limits_for(db, user_id)
         criteria["min_ton"] = limits["all_min_ton"]
+        criteria["min_stars"] = limits["all_min_stars"]
         for global_key, gift_key in (("all_max_ton", "max_ton"), ("all_max_stars", "max_stars")):
             if limit := limits[global_key]:
                 current = criteria.get(gift_key)
@@ -1197,10 +1205,9 @@ async def main() -> None:
                 except Exception:
                     LOG.warning("Could not remove old app launcher for %s", user_id)
             url = webapp_start_url(db, gifts, user_id, config.site_url)
-            keyboard = types.ReplyKeyboardMarkup(
-                rows=[types.KeyboardButtonRow(buttons=[types.KeyboardButtonSimpleWebView("🌐 Открыть мини‑апп", url)])],
-                resize=True, single_use=True)
-            launcher = await bot.send_message(user_id, "Открой мини‑апп кнопкой ниже. После выбора нажми «Применить».", buttons=keyboard)
+            keyboard = types.ReplyInlineMarkup(
+                rows=[types.KeyboardButtonRow(buttons=[types.KeyboardButtonWebView("🌐 Открыть мини‑апп", url)])])
+            launcher = await bot.send_message(user_id, "Открой мини‑апп кнопкой в этом сообщении. После выбора нажми «Применить в боте».", buttons=keyboard)
             db.execute("UPDATE subscribers SET launcher_id = ? WHERE user_id = ?", (launcher.id, user_id))
             db.commit()
             await event.answer()

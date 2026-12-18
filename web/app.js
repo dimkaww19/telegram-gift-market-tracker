@@ -11,7 +11,8 @@ const previewState = {
   all: false,
   scanning: true,
   all_currency: "all",
-  all_min_ton: "",
+  all_min_ton: "7",
+  all_min_stars: "125",
   all_max_ton: "",
   all_max_stars: "",
   selected: ["1"],
@@ -29,6 +30,7 @@ const search = document.getElementById("search");
 const all = document.getElementById("watch-all");
 const globalCurrency = document.getElementById("global-currency");
 const globalMinTon = document.getElementById("all-min-ton");
+const globalMinStars = document.getElementById("all-min-stars");
 const globalMaxTon = document.getElementById("all-max-ton");
 const globalMaxStars = document.getElementById("all-max-stars");
 const notice = document.getElementById("notice");
@@ -111,6 +113,7 @@ function showNotice(message) {
 
 function readGlobalLimits() {
   const minTon = globalMinTon.value.trim();
+  const minStars = globalMinStars.value.trim();
   const ton = globalMaxTon.value.trim();
   const stars = globalMaxStars.value.trim();
   if (minTon && (!/^\d+(?:\.\d{1,9})?$/.test(minTon) || Number(minTon) < 7 || !Number.isFinite(Number(minTon)))) {
@@ -123,7 +126,11 @@ function readGlobalLimits() {
   if (stars && (!/^\d+$/.test(stars) || Number(stars) < 125 || !Number.isSafeInteger(Number(stars)))) {
     throw new Error("Цена до Stars должна быть целым числом не меньше 125.");
   }
-  return { min_ton: minTon, max_ton: ton, max_stars: stars };
+  if (minStars && (!/^\d+$/.test(minStars) || Number(minStars) < 125 || !Number.isSafeInteger(Number(minStars)))) {
+    throw new Error("Цена от Stars должна быть целым числом не меньше 125.");
+  }
+  if (minStars && stars && Number(minStars) > Number(stars)) throw new Error("Цена от Stars не может быть выше цены до Stars.");
+  return { min_ton: minTon, max_ton: ton, min_stars: minStars, max_stars: stars };
 }
 
 async function api(path, body) {
@@ -139,6 +146,7 @@ async function api(path, body) {
       if (body.mode === "all_currency") staticState.all_currency = body.currency;
       if (body.mode === "all_limits") {
         staticState.all_min_ton = body.min_ton;
+        staticState.all_min_stars = body.min_stars;
         staticState.all_max_ton = body.max_ton;
         staticState.all_max_stars = body.max_stars;
       }
@@ -178,6 +186,7 @@ async function api(path, body) {
       if (body.mode === "all_currency") previewState.all_currency = body.currency;
       if (body.mode === "all_limits") {
         previewState.all_min_ton = body.min_ton;
+        previewState.all_min_stars = body.min_stars;
         previewState.all_max_ton = body.max_ton;
         previewState.all_max_stars = body.max_stars;
       }
@@ -223,11 +232,13 @@ function render() {
   const allCurrency = ["all", "ton", "stars"].includes(state.all_currency) ? state.all_currency : "all";
   globalCurrency.querySelector(`input[value="${allCurrency}"]`).checked = true;
   globalCurrency.querySelectorAll("input").forEach(input => { input.disabled = busy; });
-  globalMinTon.value = state.all_min_ton || "";
+  globalMinTon.value = state.all_min_ton || "7";
+  globalMinStars.value = state.all_min_stars || "125";
   globalMaxTon.value = state.all_max_ton || "";
   globalMaxStars.value = state.all_max_stars || "";
   globalMinTon.disabled = busy || allCurrency === "stars";
   globalMaxTon.disabled = busy || allCurrency === "stars";
+  globalMinStars.disabled = busy || allCurrency === "ton";
   globalMaxStars.disabled = busy || allCurrency === "ton";
   const query = search.value.trim().toLocaleLowerCase("ru");
   const gifts = state.gifts.filter(g => g.name.toLocaleLowerCase("ru").includes(query));
@@ -750,6 +761,7 @@ async function saveGlobalLimits() {
     const limits = readGlobalLimits();
     await api("/api/watch", { mode: "all_limits", ...limits });
     state.all_min_ton = limits.min_ton;
+    state.all_min_stars = limits.min_stars;
     state.all_max_ton = limits.max_ton;
     state.all_max_stars = limits.max_stars;
     showNotice(isStaticSite ? "Предел цены готов. Нажми «Применить в боте», чтобы сохранить его." : "Предел цены сохранён.");
@@ -758,9 +770,10 @@ async function saveGlobalLimits() {
   }
 }
 globalMinTon.addEventListener("change", saveGlobalLimits);
+globalMinStars.addEventListener("change", saveGlobalLimits);
 globalMaxTon.addEventListener("change", saveGlobalLimits);
 globalMaxStars.addEventListener("change", saveGlobalLimits);
-for (const input of [globalMinTon, globalMaxTon, globalMaxStars]) {
+for (const input of [globalMinTon, globalMaxTon, globalMinStars, globalMaxStars]) {
   input.addEventListener("input", () => { if (isStaticSite) settingsDirty = true; });
 }
 openCatalogButton.addEventListener("click", () => setCatalogOpen(!catalogOpen));
@@ -782,6 +795,7 @@ document.getElementById("static-apply").addEventListener("click", async () => {
   try {
     const limits = readGlobalLimits();
     staticState.all_min_ton = limits.min_ton;
+    staticState.all_min_stars = limits.min_stars;
     staticState.all_max_ton = limits.max_ton;
     staticState.all_max_stars = limits.max_stars;
   } catch (error) {
@@ -794,6 +808,7 @@ document.getElementById("static-apply").addEventListener("click", async () => {
   const payload = JSON.stringify({ v: 1, all: staticState.all, scanning: staticState.scanning !== false,
     all_currency: staticState.all_currency || "all",
     all_min_ton: staticState.all_min_ton || "",
+    all_min_stars: staticState.all_min_stars || "",
     all_max_ton: staticState.all_max_ton || "", all_max_stars: staticState.all_max_stars || "",
     selected: staticState.selected.map(String), filters });
   if (new TextEncoder().encode(payload).length > 4096) {
@@ -817,11 +832,13 @@ document.getElementById("static-apply").addEventListener("click", async () => {
       showNotice("✅ Настройки сохранены в боте.");
       return;
     } catch (error) {
-      if (!webapp?.sendData || !new URLSearchParams(location.search).has("state")) {
-        showNotice(`Не удалось сохранить настройки: ${error.message}`);
-        return;
-      }
+      showNotice(`Не удалось сохранить настройки: ${error.message}`);
+      return;
     }
+  }
+  if (initData) {
+    showNotice("Нет связи с ботом. Настройки не сохранены, попробуй снова позже.");
+    return;
   }
   if (!webapp?.sendData || !new URLSearchParams(location.search).has("state")) {
     showNotice("Нет связи с ботом. Попробуй снова позже.");
@@ -890,7 +907,8 @@ if (isStaticSite) {
     staticAppliedScanning = saved.scanning !== false;
     staticState = { all: !!saved.all, scanning: staticAppliedScanning,
       all_currency: ["all", "ton", "stars"].includes(saved.all_currency) ? saved.all_currency : "all",
-      all_min_ton: String(saved.all_min_ton || ""),
+      all_min_ton: String(saved.all_min_ton || "7"),
+      all_min_stars: String(saved.all_min_stars || "125"),
       all_max_ton: String(saved.all_max_ton || ""), all_max_stars: String(saved.all_max_stars || ""),
       selected: Array.isArray(saved.selected) ? saved.selected.map(String) : [],
       filters: saved.filters && typeof saved.filters === "object" ? saved.filters : {},

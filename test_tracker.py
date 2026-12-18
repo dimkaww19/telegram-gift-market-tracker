@@ -12,7 +12,7 @@ import tracker
 from tracker import alert_text, apply_webapp_settings, filter_for, format_prices, init_db, matches_filter, menu, migrate_owner_settings, normalize_filter, recipients_for, record_listings, register_subscriber, save_filter, save_setting, seller_details, watched_ids
 
 
-def gift(slug="Test-1", price=1_000_000_000):
+def gift(slug="Test-1", price=8_000_000_000):
     return SimpleNamespace(slug=slug, title="Test", num=1,
                            owner_id=types.PeerUser(42), owner_name=None,
                            owner_address=None,
@@ -170,7 +170,7 @@ class TrackerTests(unittest.TestCase):
         self.db.commit()
         self.assertEqual(recipients_for(self.db, 1, gift(), {42}), [77])
         stars_gift = gift()
-        stars_gift.resell_amount = [types.StarsAmount(100, 0)]
+        stars_gift.resell_amount = [types.StarsAmount(125, 0)]
         save_filter(self.db, 42, 1, {"currency": "ton"})
         self.assertEqual(recipients_for(self.db, 1, stars_gift, {42}), [42, 77])
         self.assertEqual(recipients_for(self.db, 2, stars_gift, {42}), [42])
@@ -187,7 +187,7 @@ class TrackerTests(unittest.TestCase):
         candidate = gift()
         candidate.resell_amount = [types.StarsAmount(126, 0)]
         self.assertEqual(recipients_for(self.db, 1, candidate, {42}), [])
-        candidate.resell_amount = [types.StarsAmount(100, 0)]
+        candidate.resell_amount = [types.StarsAmount(125, 0)]
         self.assertEqual(recipients_for(self.db, 1, candidate, {42}), [42])
 
     def test_ton_from_price_applies_to_selected_and_all_gifts(self):
@@ -204,6 +204,18 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(recipients_for(self.db, 1, expensive, set()), [42])
         self.assertEqual(tracker.recipient_currency(self.db, 42, 1, set()), "ton")
         save_setting(self.db, "all", "1", user_id=42)
+        self.assertEqual(recipients_for(self.db, 1, cheap, {42}), [])
+        self.assertEqual(recipients_for(self.db, 1, expensive, {42}), [42])
+
+    def test_stars_from_price_excludes_cheaper_listings(self):
+        register_subscriber(self.db, 42)
+        tracker.apply_webapp_settings(self.db, [SimpleNamespace(id=1)], 42, json.dumps({
+            "v": 1, "all": True, "selected": [], "filters": {},
+            "all_currency": "stars", "all_min_stars": "500"}))
+        cheap = gift()
+        cheap.resell_amount = [types.StarsAmount(125, 0)]
+        expensive = gift()
+        expensive.resell_amount = [types.StarsAmount(600, 0)]
         self.assertEqual(recipients_for(self.db, 1, cheap, {42}), [])
         self.assertEqual(recipients_for(self.db, 1, expensive, {42}), [42])
 
@@ -238,6 +250,18 @@ class TrackerTests(unittest.TestCase):
         tracker.apply_webapp_settings(self.db, gifts, 42, json.dumps({"v": 1, "all": True,
             "scanning": False, "selected": [], "filters": {}}))
         self.assertFalse(tracker.scanning_for(self.db, 42))
+
+    def test_webapp_settings_round_trip_ton_selection_and_minimums(self):
+        gifts = [SimpleNamespace(id=1)]
+        register_subscriber(self.db, 42)
+        tracker.apply_webapp_settings(self.db, gifts, 42, json.dumps({
+            "v": 1, "all": True, "scanning": True, "all_currency": "ton",
+            "all_min_ton": "100", "all_min_stars": "125", "selected": [], "filters": {}}))
+        saved = tracker.webapp_settings(self.db, gifts, 42)
+        self.assertEqual(saved["all_currency"], "ton")
+        self.assertEqual(saved["all_min_ton"], "100")
+        self.assertEqual(saved["all_min_stars"], "125")
+        self.assertEqual(tracker.all_limits_for(self.db, 42)["all_max_ton"], "")
 
     def test_status_line_reports_clear_counts(self):
         record_listings(self.db, 1, [gift()])
@@ -282,7 +306,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(filter_for(self.db, 1, 42)["currency"], "stars")
 
     def test_alert_shows_only_chosen_currency_for_dual_price(self):
-        candidate = gift()
+        candidate = gift(price=1_000_000_000)
         candidate.resell_amount.append(types.StarsAmount(125, 0))
         self.assertIn("125 Stars", alert_text(candidate, [], [], "stars"))
         self.assertNotIn("TON", alert_text(candidate, [], [], "stars"))
